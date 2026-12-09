@@ -705,9 +705,3 @@ def main():
 if __name__ == "__main__":
     main()
 ```
-
-### Cách cập nhật lại bản chuẩn trên điện thoại:
-1. Mở trang sửa file trên GitHub: 👉 **[https://github.com/vankhanh290505/bot-check-link/edit/main/bot.py](https://github.com/vankhanh290505/bot-check-link/edit/main/bot.py)** $\rightarrow$ Chọn tất cả $\rightarrow$ Dán code trên vào $\rightarrow$ bấm **Commit changes**.
-2. Quay lại Terminal Codespaces gõ:
-```bash
-git pull && python3 bot.py
