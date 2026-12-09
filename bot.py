@@ -3,10 +3,12 @@ import os
 import sys
 import time
 import json
+import html
 import signal
 import calendar
 import requests
 import asyncio
+from urllib.parse import quote_plus
 from datetime import datetime, timezone, timedelta, date
 from playwright.async_api import async_playwright
 
@@ -72,23 +74,26 @@ def check_date_filter(date_str, filter_enabled=True):
         return False, f"Lỗi định dạng ngày ({date_str})"
 
 
+def decode_unicode_escapes(text):
+    if not text:
+        return ''
+    s = str(text)
+    if '\\u' in s:
+        try:
+            s = bytes(s, 'utf-8').decode('unicode_escape')
+            s = s.encode('utf-16', 'surrogatepass').decode('utf-16')
+        except Exception:
+            try:
+                s = json.loads(f'"{s}"')
+            except Exception:
+                pass
+    return html.unescape(s)
+
+
 def clean_display_name(raw_name):
     if not raw_name or raw_name == 'N/A':
         return 'N/A'
-    name = str(raw_name)
-    if '\\u' in name:
-        try:
-            name = json.loads(f'"{name}"')
-        except Exception:
-            pass
-    name = (
-        name.replace('&quot;', '"')
-        .replace('&amp;', '&')
-        .replace('&lt;', '<')
-        .replace('&gt;', '>')
-        .replace('&#039;', "'")
-        .replace('&#x27;', "'")
-    )
+    name = decode_unicode_escapes(raw_name)
     name = re.sub(r'\s*\(@[a-zA-Z0-9_\.\-]+\)', '', name)
     name = re.sub(
         r'\s*(?:•|on Instagram|on Threads|\| Instagram|\| Facebook|Facebook|- Home|- Trang chủ).*$',
@@ -126,37 +131,51 @@ def is_valid_username(cand):
     return c_low not in reserved and len(c_low) >= 2 and bool(re.match(r'^[a-zA-Z0-9_\.\-]+$', str(cand).strip()))
 
 
-def format_count(num):
+def format_count_1dec(num):
+    """Làm tròn số follow đến tối đa 1 chữ số thập phân: 1528 -> 1.5K, 44100 -> 44.1K, 2000 -> 2K"""
     if num is None:
         return 'N/A'
-    if isinstance(num, (int, float)):
-        if num >= 1_000_000:
-            return f"{num / 1_000_000:.2f}".rstrip('0').rstrip('.') + "M"
-        elif num >= 1_000:
-            return f"{num / 1_000:.1f}".rstrip('0').rstrip('.') + "K"
-        return str(int(num))
-    return str(num)
+    try:
+        val = float(num)
+        if val >= 1_000_000_000:
+            formatted = f"{val / 1_000_000_000:.1f}"
+            return (formatted[:-2] if formatted.endswith('.0') else formatted) + "B"
+        elif val >= 1_000_000:
+            formatted = f"{val / 1_000_000:.1f}"
+            return (formatted[:-2] if formatted.endswith('.0') else formatted) + "M"
+        elif val >= 1_000:
+            formatted = f"{val / 1_000:.1f}"
+            return (formatted[:-2] if formatted.endswith('.0') else formatted) + "K"
+        return str(int(round(val)))
+    except Exception:
+        return 'N/A'
 
 
-def normalize_follower_str(raw_val):
+def parse_and_round_follower(raw_val):
+    """Chuyển mọi định dạng số follow (1,528 | 1.528 | 44.1K | 1.5M) về chuẩn làm tròn 1 chữ số thập phân"""
     if not raw_val or raw_val == 'N/A':
         return 'N/A'
     s = str(raw_val).strip()
-    if s.isdigit():
-        return format_count(int(s))
-    m_vi = re.match(r'^([0-9\.,]+)\s*(tr|triệu|n|nghìn|ngàn|tỷ|b|m|k)$', s, re.IGNORECASE)
-    if m_vi:
-        num_part = m_vi.group(1).replace(',', '.')
-        unit = m_vi.group(2).lower()
-        if unit in ['tr', 'triệu', 'm']:
-            return f"{num_part}M"
-        elif unit in ['n', 'nghìn', 'ngàn', 'k']:
-            return f"{num_part}K"
-        elif unit in ['tỷ', 'b']:
-            return f"{num_part}B"
-    digits_only = re.sub(r'[\.,]', '', s)
-    if digits_only.isdigit() and len(digits_only) >= 4:
-        return format_count(int(digits_only))
+
+    # Trường hợp đã có hậu tố K / M / B / Tr / Nghìn
+    m_unit = re.match(r'^([0-9]+(?:[\.,][0-9]+)?)\s*(tr|triệu|n|nghìn|ngàn|tỷ|b|m|k)$', s, re.IGNORECASE)
+    if m_unit:
+        num_f = float(m_unit.group(1).replace(',', '.'))
+        unit = m_unit.group(2).lower()
+        mult = 1
+        if unit in ['k', 'n', 'nghìn', 'ngàn']:
+            mult = 1_000
+        elif unit in ['m', 'tr', 'triệu']:
+            mult = 1_000_000
+        elif unit in ['b', 'tỷ']:
+            mult = 1_000_000_000
+        return format_count_1dec(num_f * mult)
+
+    # Trường hợp số nguyên có dấu phẩy/chấm ngăn cách hàng nghìn: 1,528 hoặc 1.528 hoặc 1528
+    digits_only = re.sub(r'[\.,\s]', '', s)
+    if digits_only.isdigit():
+        return format_count_1dec(int(digits_only))
+
     return s
 
 
@@ -165,40 +184,36 @@ def parse_meta_profile_strict(html_text, target_username):
     followers = 'N/A'
     u_esc = re.escape(target_username)
 
-    og_title_m = (
-        re.search(r'<meta[^>]*property=["\']og:title["\'][^>]*content=["\']([^"\']+)["\']', html_text, re.IGNORECASE)
-        or re.search(r'<meta[^>]*content=["\']([^"\']+)["\'][^>]*property=["\']og:title["\']', html_text, re.IGNORECASE)
-    )
-    meta_desc_m = (
-        re.search(r'<meta[^>]*name=["\']description["\'][^>]*content=["\']([^"\']+)["\']', html_text, re.IGNORECASE)
-        or re.search(r'<meta[^>]*content=["\']([^"\']+)["\'][^>]*name=["\']description["\']', html_text, re.IGNORECASE)
-        or re.search(r'<meta[^>]*property=["\']og:description["\'][^>]*content=["\']([^"\']+)["\']', html_text, re.IGNORECASE)
-        or re.search(r'<meta[^>]*content=["\']([^"\']+)["\'][^>]*property=["\']og:description["\']', html_text, re.IGNORECASE)
-    )
+    # 1. Thẻ og:title & description chứa đúng (@username)
+    for m_tag in re.finditer(r'content=["\']([^"\']+)["\']', html_text, re.IGNORECASE):
+        content_val = decode_unicode_escapes(m_tag.group(1))
+        if re.search(rf'\(@{u_esc}\)', content_val, re.IGNORECASE):
+            # Dạng: "अंकित सिंह (@its__ankit_dude) • Instagram..." hoặc "... from अंकित सिंह (@its__ankit_dude)"
+            m_from = re.search(rf'from\s+(.+?)\s*\(@{u_esc}\)', content_val, re.IGNORECASE)
+            if m_from and full_name == 'N/A':
+                cand = clean_display_name(m_from.group(1))
+                if cand != 'N/A':
+                    full_name = cand
+            elif full_name == 'N/A':
+                cand = clean_display_name(content_val)
+                if cand != 'N/A':
+                    full_name = cand
 
-    title_str = og_title_m.group(1) if og_title_m else ''
-    desc_str = meta_desc_m.group(1) if meta_desc_m else ''
+            # Bắt số followers ngay trong cùng thẻ meta đó (VD: "1,528 Followers")
+            if followers == 'N/A':
+                f_m = re.search(
+                    r'\b([0-9]{1,3}(?:[\.,][0-9]{3})+|[0-9]+(?:[\.,][0-9]+)?\s*(?:K|M|B|Tr|Triệu|N|Nghìn|Ngàn)?)\s*(?:Followers|Follower|người theo dõi)\b',
+                    content_val,
+                    re.IGNORECASE
+                )
+                if f_m:
+                    followers = parse_and_round_follower(f_m.group(1))
 
-    if re.search(rf'\(@{u_esc}\)', title_str, re.IGNORECASE):
-        full_name = clean_display_name(title_str)
-
-    if re.search(rf'\(@{u_esc}\)', desc_str, re.IGNORECASE) or target_username.lower() in desc_str.lower():
-        f_m = re.search(
-            r'\b([0-9]+(?:[\.,][0-9]+)?\s*(?:K|M|B|Tr|Triệu|N|Nghìn|Ngàn)?)\s*(?:Followers|Follower|người theo dõi)\b',
-            desc_str,
-            re.IGNORECASE
-        )
-        if f_m:
-            followers = normalize_follower_str(f_m.group(1))
-        if full_name == 'N/A':
-            fn_from_desc = re.search(rf'from\s+(.+?)\s*\(@{u_esc}\)', desc_str, re.IGNORECASE)
-            if fn_from_desc:
-                full_name = clean_display_name(fn_from_desc.group(1))
-
+    # 2. Bắt trong JSON nội bộ khóa chặt đúng "username":"target_username"
     if full_name == 'N/A':
         for pat_fn in [
-            rf'"username"\s*:\s*"{u_esc}"[\s\S]{{0,500}}?"full_name"\s*:\s*"([^"]+)"',
-            rf'"full_name"\s*:\s*"([^"]+)"[\s\S]{{0,500}}?"username"\s*:\s*"{u_esc}"'
+            rf'"username"\s*:\s*"{u_esc}"[\s\S]{{0,600}}?"full_name"\s*:\s*"([^"]+)"',
+            rf'"full_name"\s*:\s*"([^"]+)"[\s\S]{{0,600}}?"username"\s*:\s*"{u_esc}"'
         ]:
             m_fn = re.search(pat_fn, html_text, re.IGNORECASE)
             if m_fn:
@@ -209,14 +224,14 @@ def parse_meta_profile_strict(html_text, target_username):
 
     if followers == 'N/A':
         for pat_flw in [
-            rf'"username"\s*:\s*"{u_esc}"[\s\S]{{0,1200}}?"edge_followed_by"\s*:\s*\{{\s*"count"\s*:\s*(\d+)',
-            rf'"edge_followed_by"\s*:\s*\{{\s*"count"\s*:\s*(\d+)[\s\S]{{0,1200}}?"username"\s*:\s*"{u_esc}"',
-            rf'"username"\s*:\s*"{u_esc}"[\s\S]{{0,1200}}?"follower_count"\s*:\s*(\d+)',
-            rf'"follower_count"\s*:\s*(\d+)[\s\S]{{0,1200}}?"username"\s*:\s*"{u_esc}"'
+            rf'"username"\s*:\s*"{u_esc}"[\s\S]{{0,1500}}?"edge_followed_by"\s*:\s*\{{\s*"count"\s*:\s*(\d+)',
+            rf'"edge_followed_by"\s*:\s*\{{\s*"count"\s*:\s*(\d+)[\s\S]{{0,1500}}?"username"\s*:\s*"{u_esc}"',
+            rf'"username"\s*:\s*"{u_esc}"[\s\S]{{0,1500}}?"follower_count"\s*:\s*(\d+)',
+            rf'"follower_count"\s*:\s*(\d+)[\s\S]{{0,1500}}?"username"\s*:\s*"{u_esc}"'
         ]:
             m_flw = re.search(pat_flw, html_text, re.IGNORECASE)
             if m_flw:
-                followers = format_count(int(m_flw.group(1)))
+                followers = format_count_1dec(int(m_flw.group(1)))
                 break
 
     return full_name, followers
@@ -249,7 +264,6 @@ def parse_relative_date_text(text_content):
 
     if re.search(r'\b(?:vừa xong|just now)\b', text_content, re.IGNORECASE):
         return now_vn.strftime("%d/%m/%Y")
-
     if re.search(r'\b(?:hôm qua|yesterday)\b', text_content, re.IGNORECASE):
         return (now_vn - timedelta(days=1)).strftime("%d/%m/%Y")
 
@@ -278,20 +292,6 @@ def parse_relative_date_text(text_content):
         'jul': 7, 'july': 7, 'aug': 8, 'august': 8, 'sep': 9, 'september': 9,
         'oct': 10, 'october': 10, 'nov': 11, 'november': 11, 'dec': 12, 'december': 12
     }
-
-    vi_date_full = re.search(r'(\d{1,2})\s+tháng\s+(\d{1,2})(?:,\s*|\s+năm\s+|\s+)(\d{4})', text_content, re.IGNORECASE)
-    if vi_date_full:
-        d, m, y = map(int, vi_date_full.groups())
-        if 1 <= d <= 31 and 1 <= m <= 12:
-            return f"{d:02d}/{m:02d}/{y}"
-
-    vi_date_short = re.search(r'(\d{1,2})\s+tháng\s+(\d{1,2})\b', text_content, re.IGNORECASE)
-    if vi_date_short:
-        d, m = map(int, vi_date_short.groups())
-        if 1 <= d <= 31 and 1 <= m <= 12:
-            y = now_vn.year if m <= now_vn.month else now_vn.year - 1
-            return f"{d:02d}/{m:02d}/{y}"
-
     en_date_full = re.search(r'\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(\d{1,2}),?\s+(\d{4})\b', text_content, re.IGNORECASE)
     if en_date_full:
         m = months_map[en_date_full.group(1).lower()]
@@ -313,18 +313,16 @@ def parse_relative_date_text(text_content):
 def extract_date_from_html(html_content, shortcode=None):
     if not html_content:
         return 'N/A'
-
     if shortcode:
-        sc_match = re.search(rf'"code"\s*:\s*"{re.escape(shortcode)}"[\s\S]{{0,1500}}?"taken_at"\s*:\s*(\d{{10}})', html_content)
-        if sc_match:
-            dt = format_timestamp(sc_match.group(1))
-            if dt != 'N/A':
-                return dt
-        sc_rev = re.search(rf'"taken_at"\s*:\s*(\d{{10}})[\s\S]{{0,1500}}?"code"\s*:\s*"{re.escape(shortcode)}"', html_content)
-        if sc_rev:
-            dt = format_timestamp(sc_rev.group(1))
-            if dt != 'N/A':
-                return dt
+        for pat_sc in [
+            rf'"code"\s*:\s*"{re.escape(shortcode)}"[\s\S]{{0,1500}}?"taken_at"\s*:\s*(\d{{10}})',
+            rf'"taken_at"\s*:\s*(\d{{10}})[\s\S]{{0,1500}}?"code"\s*:\s*"{re.escape(shortcode)}"'
+        ]:
+            sc_m = re.search(pat_sc, html_content)
+            if sc_m:
+                dt = format_timestamp(sc_m.group(1))
+                if dt != 'N/A':
+                    return dt
 
     for pat in [
         r'<time[^>]*datetime=["\']([^"\']+)["\']',
@@ -386,11 +384,12 @@ PROFILE_CACHE = {}
 def fetch_profile_exact_sync(username):
     full_name = 'N/A'
     followers = 'N/A'
+    u_esc = re.escape(username)
 
+    # Cổng 1: User-Agent chính chủ hệ sinh thái Meta (WhatsApp / Facebook Crawler)
     for ua in [
         "WhatsApp/2.23.20.0",
-        "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
-        "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
+        "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"
     ]:
         try:
             r = requests.get(
@@ -409,6 +408,49 @@ def fetch_profile_exact_sync(username):
         except Exception:
             pass
 
+    # Cổng 2: Tìm chính xác chuỗi "(@username)" trên DuckDuckGo HTML (không bị Instagram chặn IP Cloud)
+    try:
+        q = quote_plus(f'"(@{username})" instagram')
+        r_ddg = requests.post(
+            "https://html.duckduckgo.com/html/",
+            data={"q": f'"(@{username})" instagram'},
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                "Referer": "https://html.duckduckgo.com/"
+            },
+            timeout=5
+        )
+        if r_ddg.status_code == 200:
+            ddg_text = decode_unicode_escapes(re.sub(r'<[^>]+>', ' ', r_ddg.text))
+            ddg_text = re.sub(r'\s+', ' ', ddg_text)
+
+            # Bắt tiêu đề chuẩn của Instagram: "अंकित सिंह (@its__ankit_dude) • Instagram"
+            if full_name == 'N/A':
+                m_title = re.search(rf'([^\|\•\-\n]{{1,60}}?)\s*\(@{u_esc}\)', ddg_text, re.IGNORECASE)
+                if m_title:
+                    cand = clean_display_name(m_title.group(1))
+                    if cand != 'N/A':
+                        full_name = cand
+
+            # Bắt số followers nằm trong cửa sổ 250 ký tự quanh (@username)
+            if followers == 'N/A':
+                for m_pos in re.finditer(rf'\(@{u_esc}\)', ddg_text, re.IGNORECASE):
+                    win = ddg_text[max(0, m_pos.start() - 220):min(len(ddg_text), m_pos.end() + 220)]
+                    f_m = re.search(
+                        r'\b([0-9]{1,3}(?:[\.,][0-9]{3})+|[0-9]+(?:[\.,][0-9]+)?\s*(?:K|M|B|Tr|Triệu|N|Nghìn|Ngàn)?)\s*(?:Followers|Follower|người theo dõi)\b',
+                        win,
+                        re.IGNORECASE
+                    )
+                    if f_m:
+                        followers = parse_and_round_follower(f_m.group(1))
+                        break
+
+            if full_name != 'N/A' and followers != 'N/A':
+                return {'full_name': full_name, 'followers': followers}
+    except Exception:
+        pass
+
+    # Cổng 3: Instagram Web Profile API
     try:
         api_url = f"https://www.instagram.com/api/v1/users/web_profile_info/?username={username}"
         headers = {
@@ -425,12 +467,13 @@ def fetch_profile_exact_sync(username):
                     full_name = clean_display_name(user_obj.get("full_name"))
                 f_cnt = user_obj.get("edge_followed_by", {}).get("count")
                 if followers == 'N/A' and f_cnt is not None:
-                    followers = format_count(int(f_cnt))
+                    followers = format_count_1dec(int(f_cnt))
                 if full_name != 'N/A' and followers != 'N/A':
                     return {'full_name': full_name, 'followers': followers}
     except Exception:
         pass
 
+    # Cổng 4: Instagram Profile Embed
     try:
         r_emb = requests.get(
             f"https://www.instagram.com/{username}/embed/",
@@ -444,9 +487,9 @@ def fetch_profile_exact_sync(username):
             if followers == 'N/A' and flw_e != 'N/A':
                 followers = flw_e
             if followers == 'N/A':
-                m_emb_f = re.search(r'([0-9\.,]+[KMBkmb]?)\s*(?:Followers|followers)', r_emb.text)
+                m_emb_f = re.search(r'([0-9]{1,3}(?:[\.,][0-9]{3})+|[0-9]+(?:[\.,][0-9]+)?[KMBkmb]?)\s*(?:Followers|followers)', r_emb.text)
                 if m_emb_f:
-                    followers = normalize_follower_str(m_emb_f.group(1))
+                    followers = parse_and_round_follower(m_emb_f.group(1))
     except Exception:
         pass
 
@@ -459,7 +502,7 @@ async def resolve_profile_exact(context, username, initial_fn='N/A', initial_fol
         return PROFILE_CACHE[c_key]
 
     full_name = clean_display_name(initial_fn)
-    followers = initial_followers
+    followers = parse_and_round_follower(initial_followers)
 
     if full_name == 'N/A' or followers == 'N/A':
         api_res = await asyncio.to_thread(fetch_profile_exact_sync, username)
@@ -517,6 +560,11 @@ async def scan_post_step1(context, stt, original_url):
                 u_m = re.search(r'"username"\s*:\s*"([a-zA-Z0-9_\.\-]+)"', txt)
                 if u_m and is_valid_username(u_m.group(1)) and 'username' not in captured:
                     captured['username'] = u_m.group(1)
+                    fn_c, flw_c = parse_meta_profile_strict(txt, u_m.group(1))
+                    if fn_c != 'N/A':
+                        captured['full_name'] = fn_c
+                    if flw_c != 'N/A':
+                        captured['followers'] = flw_c
                 ts_m = re.search(r'"taken_at(?:_timestamp)?"\s*:\s*(\d{10})', txt)
                 if ts_m and 'post_date' not in captured:
                     captured['post_date'] = format_timestamp(ts_m.group(1))
@@ -580,8 +628,8 @@ async def scan_post_step1(context, stt, original_url):
         'stt': stt,
         'url_goc': original_url,
         'username': target_username or 'N/A',
-        'ten_hien_thi': 'N/A',
-        'followers': 'N/A',
+        'ten_hien_thi': captured.get('full_name', 'N/A'),
+        'followers': captured.get('followers', 'N/A'),
         'ngay_dang': post_date
     }
 
@@ -706,7 +754,7 @@ async def run_telegram_bot(token, sheet_url, initial_filter_enabled=True):
     if not me.get("ok"):
         print("❌ Token Telegram không hợp lệ!")
         return
-    print(f"🤖 BOT @{me['result']['username']} ĐÃ SẴN SÀNG (BẢN V5)! Hôm nay: {get_vn_today().strftime('%d/%m/%Y')} | Mốc giữ bài: từ {get_cutoff_date().strftime('%d/%m/%Y')} trở lên")
+    print(f"🤖 BOT @{me['result']['username']} ĐÃ SẴN SÀNG (BẢN V6)! Hôm nay: {get_vn_today().strftime('%d/%m/%Y')} | Mốc giữ bài: từ {get_cutoff_date().strftime('%d/%m/%Y')} trở lên")
 
     while True:
         try:
@@ -733,7 +781,7 @@ async def run_telegram_bot(token, sheet_url, initial_filter_enabled=True):
 
                 if cmd in ["/start", "/help"]:
                     send_telegram_message(token, chat_id,
-                        f"🤖 Bot Check Link Instagram V5 (Hôm nay: {today_str})\n"
+                        f"🤖 Bot Check Link Instagram V6 (Hôm nay: {today_str})\n"
                         f"📌 Mốc lọc tự động: Giữ bài đăng từ {cutoff_str} trở lên (dưới {cutoff_str} loại bỏ)\n"
                         f"• /loc_on : Bật lọc theo mốc ngày tháng trước\n"
                         f"• /loc_off : Tắt lọc (Lấy tất cả)\n"
@@ -750,7 +798,7 @@ async def run_telegram_bot(token, sheet_url, initial_filter_enabled=True):
                     continue
                 elif cmd == "/status":
                     st = f"BẬT (Giữ từ {cutoff_str} trở lên)" if filter_enabled else "TẮT"
-                    send_telegram_message(token, chat_id, f"🟢 Bot V5 đang chạy!\n📅 Hôm nay: {today_str}\n⚙️ Bộ lọc: {st}")
+                    send_telegram_message(token, chat_id, f"🟢 Bot V6 đang chạy!\n📅 Hôm nay: {today_str}\n⚙️ Bộ lọc: {st}")
                     continue
 
                 items = extract_stt_and_urls(text)
