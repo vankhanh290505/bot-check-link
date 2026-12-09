@@ -161,12 +161,10 @@ def normalize_follower_str(raw_val):
 
 
 def parse_meta_profile_strict(html_text, target_username):
-    """Chỉ bóc tách Tên + Follow khi thẻ meta hoặc JSON khớp CHÍNH XÁC target_username"""
     full_name = 'N/A'
     followers = 'N/A'
     u_esc = re.escape(target_username)
 
-    # 1. Đọc thẻ <meta property="og:title"> & <meta property="og:description"> / <meta name="description">
     og_title_m = (
         re.search(r'<meta[^>]*property=["\']og:title["\'][^>]*content=["\']([^"\']+)["\']', html_text, re.IGNORECASE)
         or re.search(r'<meta[^>]*content=["\']([^"\']+)["\'][^>]*property=["\']og:title["\']', html_text, re.IGNORECASE)
@@ -181,7 +179,6 @@ def parse_meta_profile_strict(html_text, target_username):
     title_str = og_title_m.group(1) if og_title_m else ''
     desc_str = meta_desc_m.group(1) if meta_desc_m else ''
 
-    # Xác nhận thẻ meta này đúng là của target_username
     if re.search(rf'\(@{u_esc}\)', title_str, re.IGNORECASE):
         full_name = clean_display_name(title_str)
 
@@ -198,7 +195,6 @@ def parse_meta_profile_strict(html_text, target_username):
             if fn_from_desc:
                 full_name = clean_display_name(fn_from_desc.group(1))
 
-    # 2. Khóa chặt cặp JSON gắn liền với đúng username
     if full_name == 'N/A':
         for pat_fn in [
             rf'"username"\s*:\s*"{u_esc}"[\s\S]{{0,500}}?"full_name"\s*:\s*"([^"]+)"',
@@ -388,11 +384,9 @@ PROFILE_CACHE = {}
 
 
 def fetch_profile_exact_sync(username):
-    """Lấy chính xác 100% Tên thật + Số Follow của đúng username"""
     full_name = 'N/A'
     followers = 'N/A'
 
-    # Nguồn 1: Meta Link-Preview User-Agent (WhatsApp / facebookexternalhit) - Instagram luôn trả thẻ meta chuẩn của Profile
     for ua in [
         "WhatsApp/2.23.20.0",
         "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
@@ -415,7 +409,6 @@ def fetch_profile_exact_sync(username):
         except Exception:
             pass
 
-    # Nguồn 2: Instagram Web Profile Info API
     try:
         api_url = f"https://www.instagram.com/api/v1/users/web_profile_info/?username={username}"
         headers = {
@@ -438,7 +431,6 @@ def fetch_profile_exact_sync(username):
     except Exception:
         pass
 
-    # Nguồn 3: Trang Embed công khai của Profile
     try:
         r_emb = requests.get(
             f"https://www.instagram.com/{username}/embed/",
@@ -476,7 +468,6 @@ async def resolve_profile_exact(context, username, initial_fn='N/A', initial_fol
         if followers == 'N/A' and api_res['followers'] != 'N/A':
             followers = api_res['followers']
 
-    # Fallback cuối cùng: mở thẳng Profile bằng Playwright và đọc strict
     if full_name == 'N/A' or followers == 'N/A':
         page = await context.new_page()
         captured_prof = {}
@@ -515,7 +506,6 @@ async def resolve_profile_exact(context, username, initial_fn='N/A', initial_fol
 
 
 async def scan_post_step1(context, stt, original_url):
-    """Bước 1: Quét nhanh Ngày đăng + @username"""
     page = await context.new_page()
     captured = {}
 
@@ -586,16 +576,12 @@ async def scan_post_step1(context, stt, original_url):
     finally:
         await page.close()
 
-    fn_init, flw_init = 'N/A', 'N/A'
-    if target_username and captured.get('username') and target_username.lower() == captured['username'].lower():
-        pass
-
     return {
         'stt': stt,
         'url_goc': original_url,
         'username': target_username or 'N/A',
-        'ten_hien_thi': fn_init,
-        'followers': flw_init,
+        'ten_hien_thi': 'N/A',
+        'followers': 'N/A',
         'ngay_dang': post_date
     }
 
@@ -620,7 +606,6 @@ async def process_batch_items(items_with_stt, filter_enabled=True):
             lambda route: route.abort() if route.request.resource_type in ["image", "media", "font", "stylesheet"] else route.continue_()
         )
 
-        # BƯỚC 1: Quét song song 8 luồng lấy Ngày + @username
         sem1 = asyncio.Semaphore(8)
 
         async def worker_step1(stt, url):
@@ -630,7 +615,6 @@ async def process_batch_items(items_with_stt, filter_enabled=True):
         raw_posts = await asyncio.gather(*[worker_step1(stt, url) for stt, url in items_with_stt])
         raw_posts.sort(key=natural_sort_key)
 
-        # BƯỚC 2: Lọc ngày ngay lập tức -> Chỉ lấy Tên & Follow cho bài HỢP LỆ!
         passed_posts = []
         for item in raw_posts:
             is_ok, reason = check_date_filter(item['ngay_dang'], filter_enabled)
