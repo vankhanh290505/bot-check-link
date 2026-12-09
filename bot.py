@@ -40,11 +40,6 @@ def get_vn_today():
 
 
 def get_cutoff_date(today_dt=None):
-    """
-    Mốc ngày chặn trên lịch (lùi đúng 1 tháng, giữ nguyên ngày):
-    - Hôm nay 10/12/2026 -> Giữ bài từ 10/11/2026 trở lên (dưới 10/11/2026 loại bỏ)
-    - Ngày mai 11/12/2026 -> Giữ bài từ 11/11/2026 trở lên
-    """
     if today_dt is None:
         today_dt = get_vn_today()
     if today_dt.month == 1:
@@ -328,33 +323,44 @@ def format_account_display(full_name, username):
     return f"@{u_clean}" if u_clean else (fn_clean if fn_clean != 'N/A' else 'N/A')
 
 
-# ==============================================================================
-# BỘ ĐỌC CHROMIUM CHUẨN XÁC 100% (TỐI ƯU TỐC ĐỘ + CHẶN ẢNH/VIDEO + CACHE)
-# ==============================================================================
 PROFILE_CACHE = {}
 
 
-async def extract_account_details_from_profile(page, username):
+async def extract_account_details_from_profile(page, username, captured_api):
     c_key = username.lower()
     if c_key in PROFILE_CACHE:
         return PROFILE_CACHE[c_key]
 
-    full_name = 'N/A'
-    followers = 'N/A'
+    full_name = captured_api.get('full_name', 'N/A')
+    followers = captured_api.get('followers', 'N/A')
     profile_url = f"https://www.instagram.com/{username}/"
     try:
-        await page.goto(profile_url, wait_until="domcontentloaded", timeout=10000)
-        await asyncio.sleep(0.6)
+        await page.goto(profile_url, wait_until="domcontentloaded", timeout=12000)
+        await asyncio.sleep(1.3)
         html_content = await page.content()
 
-        followers = extract_followers_from_text_or_html(html_content)
+        if captured_api.get('followers'):
+            followers = captured_api['followers']
+        if captured_api.get('full_name'):
+            full_name = captured_api['full_name']
 
-        fn_match = re.search(r'"full_name"\s*:\s*"([^"]+)"', html_content)
-        if fn_match:
-            full_name = clean_display_name(fn_match.group(1))
+        if followers == 'N/A':
+            followers = extract_followers_from_text_or_html(html_content)
+
+        if followers == 'N/A':
+            try:
+                body_txt = await page.inner_text("body")
+                followers = extract_followers_from_text_or_html(body_txt)
+            except Exception:
+                pass
 
         if full_name == 'N/A':
-            meta_title_match = re.search(r'<meta[^>]*property=["\']og:title["\'][^>]*content=["\']([^"\']+)["\']', html_content, re.IGNORECASE)
+            fn_match = re.search(r'"full_name"\s*:\s*"([^"]+)"', html_content)
+            if fn_match:
+                full_name = clean_display_name(fn_match.group(1))
+
+        if full_name == 'N/A':
+            meta_title_match = re.search(r'<meta[^>]*(?:property|name)=["\']og:title["\'][^>]*content=["\']([^"\']+)["\']', html_content, re.IGNORECASE)
             if meta_title_match:
                 full_name = clean_display_name(meta_title_match.group(1))
 
@@ -364,7 +370,7 @@ async def extract_account_details_from_profile(page, username):
                 full_name = clean_display_name(title_match.group(1))
 
         if full_name == 'N/A' or followers == 'N/A':
-            meta_desc_match = re.search(r'<meta[^>]*property=["\']og:description["\'][^>]*content=["\']([^"\']+)["\']', html_content, re.IGNORECASE)
+            meta_desc_match = re.search(r'<meta[^>]*(?:property|name)=["\'](?:og:)?description["\'][^>]*content=["\']([^"\']+)["\']', html_content, re.IGNORECASE)
             if meta_desc_match:
                 desc_text = meta_desc_match.group(1)
                 if followers == 'N/A':
@@ -421,10 +427,9 @@ async def scrape_instagram(context, stt, original_url):
         if media_match:
             shortcode = media_match.group(1)
 
-            # Bước 1: Mở link gốc bài viết / Reel để lấy ngày đăng & dữ liệu GraphQL
             try:
                 await page.goto(original_url, wait_until="domcontentloaded", timeout=10000)
-                await asyncio.sleep(0.8)
+                await asyncio.sleep(0.9)
                 html_orig = await page.content()
 
                 post_date = captured_api.get('post_date') or extract_date_from_html(html_orig, shortcode)
@@ -451,13 +456,12 @@ async def scrape_instagram(context, stt, original_url):
             except Exception:
                 pass
 
-            # Bước 2: Dùng /embed/ nếu vẫn thiếu username hoặc ngày đăng
             if not target_username or post_date == 'N/A':
                 for kind in ["p", "reel"]:
                     try:
                         embed_url = f"https://www.instagram.com/{kind}/{shortcode}/embed/"
                         await page.goto(embed_url, wait_until="domcontentloaded", timeout=8000)
-                        await asyncio.sleep(0.6)
+                        await asyncio.sleep(0.7)
                         emb_html = await page.content()
 
                         if post_date == 'N/A':
@@ -492,9 +496,8 @@ async def scrape_instagram(context, stt, original_url):
         if captured_api.get('followers'):
             followers = captured_api['followers']
 
-        # Bước 3: Quét trang cá nhân để lấy Tên đầy đủ + Số Follow chuẩn xác
         if target_username and (full_name == 'N/A' or followers == 'N/A'):
-            prof = await extract_account_details_from_profile(page, target_username)
+            prof = await extract_account_details_from_profile(page, target_username, captured_api)
             if full_name == 'N/A' and prof['full_name'] != 'N/A':
                 full_name = prof['full_name']
             if followers == 'N/A' and prof['followers'] != 'N/A':
@@ -529,7 +532,6 @@ async def process_batch_items(items_with_stt, filter_enabled=True):
             viewport={'width': 1280, 'height': 800},
             locale="en-US"
         )
-        # Chặn tải ảnh, video, font để chạy nhanh gấp đôi
         await context.route(
             "**/*",
             lambda route: route.abort() if route.request.resource_type in ["image", "media", "font"] else route.continue_()
