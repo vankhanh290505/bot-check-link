@@ -326,61 +326,105 @@ def format_account_display(full_name, username):
 PROFILE_CACHE = {}
 
 
-async def extract_account_details_from_profile(page, username, captured_api):
+def fetch_profile_via_api_sync(username):
+    """Cổng 1 & 2: Gọi thẳng API nội bộ & trang Embed công khai của Instagram (0.2s, không bị tường đăng nhập)"""
+    full_name = 'N/A'
+    followers = 'N/A'
+
+    # Cổng 1: Instagram Web Profile Info API
+    try:
+        api_url = f"https://www.instagram.com/api/v1/users/web_profile_info/?username={username}"
+        headers = {
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1",
+            "X-IG-App-ID": "936619743392459",
+            "X-Requested-With": "XMLHttpRequest",
+            "Accept": "*/*",
+            "Referer": f"https://www.instagram.com/{username}/"
+        }
+        r = requests.get(api_url, headers=headers, timeout=5)
+        if r.status_code == 200 and r.text.startswith("{"):
+            data = r.json()
+            user_obj = data.get("data", {}).get("user", {})
+            if user_obj:
+                fn = user_obj.get("full_name")
+                if fn:
+                    full_name = clean_display_name(fn)
+                f_cnt = user_obj.get("edge_followed_by", {}).get("count")
+                if f_cnt is not None:
+                    followers = format_count(int(f_cnt))
+                if full_name != 'N/A' and followers != 'N/A':
+                    return {'full_name': full_name, 'followers': followers}
+    except Exception:
+        pass
+
+    # Cổng 2: Trang Embed công khai của Profile (luôn mở public cho website bên thứ 3)
+    try:
+        emb_url = f"https://www.instagram.com/{username}/embed/"
+        headers_emb = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Accept-Language": "en-US,en;q=0.9"
+        }
+        r_emb = requests.get(emb_url, headers=headers_emb, timeout=5)
+        if r_emb.status_code == 200:
+            html_e = r_emb.text
+            if followers == 'N/A':
+                followers = extract_followers_from_text_or_html(html_e)
+            if full_name == 'N/A':
+                fn_m = re.search(r'"full_name"\s*:\s*"([^"]+)"', html_e) or \
+                       re.search(r'class=["\']HeaderName["\'][^>]*>([^<]+)<', html_e, re.IGNORECASE)
+                if fn_m:
+                    full_name = clean_display_name(fn_m.group(1))
+    except Exception:
+        pass
+
+    return {'full_name': full_name, 'followers': followers}
+
+
+async def resolve_profile_fast(context, username, initial_fn='N/A', initial_followers='N/A'):
     c_key = username.lower()
     if c_key in PROFILE_CACHE:
         return PROFILE_CACHE[c_key]
 
-    full_name = captured_api.get('full_name', 'N/A')
-    followers = captured_api.get('followers', 'N/A')
-    profile_url = f"https://www.instagram.com/{username}/"
-    try:
-        await page.goto(profile_url, wait_until="domcontentloaded", timeout=12000)
-        await asyncio.sleep(1.3)
-        html_content = await page.content()
+    full_name = initial_fn
+    followers = initial_followers
 
-        if captured_api.get('followers'):
-            followers = captured_api['followers']
-        if captured_api.get('full_name'):
-            full_name = captured_api['full_name']
+    # Bước A: Gọi API + Embed công khai siêu tốc (0.2s)
+    if full_name == 'N/A' or followers == 'N/A':
+        api_res = await asyncio.to_thread(fetch_profile_via_api_sync, username)
+        if full_name == 'N/A' and api_res['full_name'] != 'N/A':
+            full_name = api_res['full_name']
+        if followers == 'N/A' and api_res['followers'] != 'N/A':
+            followers = api_res['followers']
 
-        if followers == 'N/A':
-            followers = extract_followers_from_text_or_html(html_content)
+    # Bước B: Dự phòng bằng trình duyệt giả lập iPhone nếu Cổng 1 & 2 chưa đủ
+    if full_name == 'N/A' or followers == 'N/A':
+        page = await context.new_page()
+        try:
+            await page.set_extra_http_headers({"Accept-Language": "en-US,en;q=0.9"})
+            await page.goto(f"https://www.instagram.com/{username}/embed/", wait_until="domcontentloaded", timeout=8000)
+            await asyncio.sleep(0.5)
+            html_c = await page.content()
+            if followers == 'N/A':
+                followers = extract_followers_from_text_or_html(html_c)
+            if full_name == 'N/A':
+                fn_m = re.search(r'"full_name"\s*:\s*"([^"]+)"', html_c) or re.search(r'<title>([^<]+)</title>', html_c)
+                if fn_m:
+                    full_name = clean_display_name(fn_m.group(1))
 
-        if followers == 'N/A':
-            try:
-                body_txt = await page.inner_text("body")
-                followers = extract_followers_from_text_or_html(body_txt)
-            except Exception:
-                pass
-
-        if full_name == 'N/A':
-            fn_match = re.search(r'"full_name"\s*:\s*"([^"]+)"', html_content)
-            if fn_match:
-                full_name = clean_display_name(fn_match.group(1))
-
-        if full_name == 'N/A':
-            meta_title_match = re.search(r'<meta[^>]*(?:property|name)=["\']og:title["\'][^>]*content=["\']([^"\']+)["\']', html_content, re.IGNORECASE)
-            if meta_title_match:
-                full_name = clean_display_name(meta_title_match.group(1))
-
-        if full_name == 'N/A':
-            title_match = re.search(r'<title>([^<]+)</title>', html_content, re.IGNORECASE)
-            if title_match:
-                full_name = clean_display_name(title_match.group(1))
-
-        if full_name == 'N/A' or followers == 'N/A':
-            meta_desc_match = re.search(r'<meta[^>]*(?:property|name)=["\'](?:og:)?description["\'][^>]*content=["\']([^"\']+)["\']', html_content, re.IGNORECASE)
-            if meta_desc_match:
-                desc_text = meta_desc_match.group(1)
+            if followers == 'N/A' or full_name == 'N/A':
+                await page.goto(f"https://www.instagram.com/{username}/", wait_until="domcontentloaded", timeout=8000)
+                await asyncio.sleep(0.7)
+                html_p = await page.content()
                 if followers == 'N/A':
-                    followers = extract_followers_from_text_or_html(desc_text)
+                    followers = extract_followers_from_text_or_html(html_p)
                 if full_name == 'N/A':
-                    from_match = re.search(r'from\s+(.+?)\s*\(@', desc_text)
-                    if from_match:
-                        full_name = clean_display_name(from_match.group(1))
-    except Exception:
-        pass
+                    meta_t = re.search(r'<meta[^>]*property=["\']og:title["\'][^>]*content=["\']([^"\']+)["\']', html_p, re.IGNORECASE)
+                    if meta_t:
+                        full_name = clean_display_name(meta_t.group(1))
+        except Exception:
+            pass
+        finally:
+            await page.close()
 
     res = {'full_name': full_name, 'followers': followers}
     if full_name != 'N/A' or followers != 'N/A':
@@ -388,9 +432,10 @@ async def extract_account_details_from_profile(page, username, captured_api):
     return res
 
 
-async def scrape_instagram(context, stt, original_url):
+async def scan_post_step1(context, stt, original_url):
+    """Bước 1: Chỉ lấy thật nhanh Ngày đăng + @username để lọc loại sớm bài quá hạn"""
     page = await context.new_page()
-    captured_api = {}
+    captured = {}
 
     async def handle_response(response):
         try:
@@ -399,25 +444,23 @@ async def scrape_instagram(context, stt, original_url):
                 if response.status == 200:
                     txt = await response.text()
                     u_m = re.search(r'"username"\s*:\s*"([a-zA-Z0-9_\.\-]+)"', txt)
-                    if u_m and is_valid_username(u_m.group(1)) and 'username' not in captured_api:
-                        captured_api['username'] = u_m.group(1)
+                    if u_m and is_valid_username(u_m.group(1)) and 'username' not in captured:
+                        captured['username'] = u_m.group(1)
                     fn_m = re.search(r'"full_name"\s*:\s*"([^"]+)"', txt)
-                    if fn_m and 'full_name' not in captured_api:
-                        captured_api['full_name'] = clean_display_name(fn_m.group(1))
+                    if fn_m and 'full_name' not in captured:
+                        captured['full_name'] = clean_display_name(fn_m.group(1))
                     f_m = re.search(r'"edge_followed_by"\s*:\s*\{\s*"count"\s*:\s*(\d+)', txt) or re.search(r'"follower_count"\s*:\s*(\d+)', txt)
-                    if f_m and 'followers' not in captured_api:
-                        captured_api['followers'] = format_count(int(f_m.group(1)))
+                    if f_m and 'followers' not in captured:
+                        captured['followers'] = format_count(int(f_m.group(1)))
                     ts_m = re.search(r'"taken_at(?:_timestamp)?"\s*:\s*(\d{10})', txt)
-                    if ts_m and 'post_date' not in captured_api:
-                        captured_api['post_date'] = format_timestamp(ts_m.group(1))
+                    if ts_m and 'post_date' not in captured:
+                        captured['post_date'] = format_timestamp(ts_m.group(1))
         except Exception:
             pass
 
     page.on("response", handle_response)
 
     target_username = None
-    full_name = 'N/A'
-    followers = 'N/A'
     post_date = 'N/A'
 
     media_match = re.search(r'instagram\.com/(?:reel|reels|p)/([a-zA-Z0-9_\-]+)', original_url, re.IGNORECASE)
@@ -426,82 +469,42 @@ async def scrape_instagram(context, stt, original_url):
     try:
         if media_match:
             shortcode = media_match.group(1)
+            await page.goto(original_url, wait_until="domcontentloaded", timeout=9000)
+            await asyncio.sleep(0.6)
+            html_orig = await page.content()
 
-            try:
-                await page.goto(original_url, wait_until="domcontentloaded", timeout=10000)
-                await asyncio.sleep(0.9)
-                html_orig = await page.content()
+            post_date = captured.get('post_date') or extract_date_from_html(html_orig, shortcode)
+            if post_date == 'N/A':
+                try:
+                    time_el = await page.query_selector("time")
+                    if time_el:
+                        dt_attr = await time_el.get_attribute("datetime")
+                        post_date = format_timestamp(dt_attr) if dt_attr else parse_relative_date_text(await time_el.inner_text())
+                except Exception:
+                    pass
 
-                post_date = captured_api.get('post_date') or extract_date_from_html(html_orig, shortcode)
+            if captured.get('username'):
+                target_username = captured['username']
+            else:
+                u_m = re.search(r'"owner"\s*:\s*\{[^}]*?"username"\s*:\s*"([a-zA-Z0-9_\.\-]+)"', html_orig) or \
+                      re.search(r'"user"\s*:\s*\{[^}]*?"username"\s*:\s*"([a-zA-Z0-9_\.\-]+)"', html_orig)
+                if u_m and is_valid_username(u_m.group(1)):
+                    target_username = u_m.group(1)
+
+            if post_date == 'N/A' or not target_username:
+                await page.goto(f"https://www.instagram.com/p/{shortcode}/embed/", wait_until="domcontentloaded", timeout=7000)
+                await asyncio.sleep(0.5)
+                emb_html = await page.content()
                 if post_date == 'N/A':
-                    try:
-                        time_el = await page.query_selector("time")
-                        if time_el:
-                            dt_attr = await time_el.get_attribute("datetime")
-                            if dt_attr:
-                                post_date = format_timestamp(dt_attr)
-                            if post_date == 'N/A':
-                                t_txt = await time_el.inner_text()
-                                post_date = parse_relative_date_text(t_txt)
-                    except Exception:
-                        pass
-
-                if captured_api.get('username'):
-                    target_username = captured_api['username']
-                else:
-                    u_m = re.search(r'"owner"\s*:\s*\{[^}]*?"username"\s*:\s*"([a-zA-Z0-9_\.\-]+)"', html_orig) or \
-                          re.search(r'"user"\s*:\s*\{[^}]*?"username"\s*:\s*"([a-zA-Z0-9_\.\-]+)"', html_orig)
-                    if u_m and is_valid_username(u_m.group(1)):
-                        target_username = u_m.group(1)
-            except Exception:
-                pass
-
-            if not target_username or post_date == 'N/A':
-                for kind in ["p", "reel"]:
-                    try:
-                        embed_url = f"https://www.instagram.com/{kind}/{shortcode}/embed/"
-                        await page.goto(embed_url, wait_until="domcontentloaded", timeout=8000)
-                        await asyncio.sleep(0.7)
-                        emb_html = await page.content()
-
-                        if post_date == 'N/A':
-                            post_date = extract_date_from_html(emb_html, shortcode)
-                            if post_date == 'N/A':
-                                try:
-                                    t_el = await page.query_selector("time")
-                                    if t_el:
-                                        dt_attr = await t_el.get_attribute("datetime")
-                                        post_date = format_timestamp(dt_attr) if dt_attr else parse_relative_date_text(await t_el.inner_text())
-                                except Exception:
-                                    pass
-
-                        if not target_username:
-                            u_m = re.search(r'"username"\s*:\s*"([a-zA-Z0-9_\.\-]+)"', emb_html) or \
-                                  re.search(r'class=["\']UsernameText["\'][^>]*>([^<]+)<', emb_html, re.IGNORECASE) or \
-                                  re.search(r'href=["\']https?://(?:www\.)?instagram\.com/([a-zA-Z0-9_\.\-]+)/?\?utm_source=ig_embed', emb_html, re.IGNORECASE)
-                            if u_m:
-                                cand = u_m.group(1).replace('@', '').strip()
-                                if is_valid_username(cand):
-                                    target_username = cand
-                        if target_username and post_date != 'N/A':
-                            break
-                    except Exception:
-                        pass
+                    post_date = extract_date_from_html(emb_html, shortcode)
+                if not target_username:
+                    u_m = re.search(r'"username"\s*:\s*"([a-zA-Z0-9_\.\-]+)"', emb_html) or \
+                          re.search(r'class=["\']UsernameText["\'][^>]*>([^<]+)<', emb_html, re.IGNORECASE)
+                    if u_m and is_valid_username(u_m.group(1).replace('@', '').strip()):
+                        target_username = u_m.group(1).replace('@', '').strip()
 
         elif profile_match and is_valid_username(profile_match.group(1)):
             target_username = profile_match.group(1)
-
-        if captured_api.get('full_name'):
-            full_name = captured_api['full_name']
-        if captured_api.get('followers'):
-            followers = captured_api['followers']
-
-        if target_username and (full_name == 'N/A' or followers == 'N/A'):
-            prof = await extract_account_details_from_profile(page, target_username, captured_api)
-            if full_name == 'N/A' and prof['full_name'] != 'N/A':
-                full_name = prof['full_name']
-            if followers == 'N/A' and prof['followers'] != 'N/A':
-                followers = prof['followers']
 
     except Exception:
         pass
@@ -512,16 +515,17 @@ async def scrape_instagram(context, stt, original_url):
         'stt': stt,
         'url_goc': original_url,
         'username': target_username or 'N/A',
-        'ten_hien_thi': full_name,
-        'account_display': format_account_display(full_name, target_username),
-        'followers': followers,
+        'ten_hien_thi': captured.get('full_name', 'N/A'),
+        'followers': captured.get('followers', 'N/A'),
         'ngay_dang': post_date
     }
 
 
 async def process_batch_items(items_with_stt, filter_enabled=True):
     PROFILE_CACHE.clear()
-    results = []
+    valid_results = []
+    skipped_results = []
+
     async with async_playwright() as p:
         browser = await p.chromium.launch(
             headless=True,
@@ -534,31 +538,51 @@ async def process_batch_items(items_with_stt, filter_enabled=True):
         )
         await context.route(
             "**/*",
-            lambda route: route.abort() if route.request.resource_type in ["image", "media", "font"] else route.continue_()
+            lambda route: route.abort() if route.request.resource_type in ["image", "media", "font", "stylesheet"] else route.continue_()
         )
 
-        semaphore = asyncio.Semaphore(5)
+        # BƯỚC 1: Quét song song 8 luồng chỉ lấy Ngày + @username
+        sem1 = asyncio.Semaphore(8)
 
-        async def worker(stt, url):
-            async with semaphore:
-                res = await scrape_instagram(context, stt, url)
-                print(f"   -> [STT {stt}] {res['account_display']} | Follow: {res['followers']} | Ngày: {res['ngay_dang']}")
-                return res
+        async def worker_step1(stt, url):
+            async with sem1:
+                return await scan_post_step1(context, stt, url)
 
-        results = await asyncio.gather(*[worker(stt, url) for stt, url in items_with_stt])
+        raw_posts = await asyncio.gather(*[worker_step1(stt, url) for stt, url in items_with_stt])
+        raw_posts.sort(key=natural_sort_key)
+
+        # BƯỚC 2: Lọc ngày ngay lập tức -> Chỉ đi lấy Tên & Follow cho bài HỢP LỆ!
+        passed_posts = []
+        for item in raw_posts:
+            is_ok, reason = check_date_filter(item['ngay_dang'], filter_enabled)
+            if is_ok:
+                passed_posts.append(item)
+            else:
+                skipped_results.append({'stt': item['stt'], 'url': item['url_goc'], 'reason': reason})
+
+        sem2 = asyncio.Semaphore(8)
+
+        async def worker_step2(item):
+            async with sem2:
+                uname = item['username']
+                fn = item['ten_hien_thi']
+                flw = item['followers']
+                if uname != 'N/A' and (fn == 'N/A' or flw == 'N/A'):
+                    prof = await resolve_profile_fast(context, uname, fn, flw)
+                    if fn == 'N/A':
+                        fn = prof['full_name']
+                    if flw == 'N/A':
+                        flw = prof['followers']
+                item['ten_hien_thi'] = fn
+                item['followers'] = flw
+                item['account_display'] = format_account_display(fn, uname)
+                print(f"   -> [STT {item['stt']}] {item['account_display']} | Follow: {flw} | Ngày: {item['ngay_dang']}")
+                return item
+
+        valid_results = await asyncio.gather(*[worker_step2(it) for it in passed_posts])
         await browser.close()
 
-    results.sort(key=natural_sort_key)
-
-    valid_results = []
-    skipped_results = []
-    for res in results:
-        is_ok, reason = check_date_filter(res['ngay_dang'], filter_enabled)
-        if is_ok:
-            valid_results.append(res)
-        else:
-            skipped_results.append({'stt': res['stt'], 'url': res['url_goc'], 'reason': reason})
-
+    valid_results.sort(key=natural_sort_key)
     return valid_results, skipped_results
 
 
