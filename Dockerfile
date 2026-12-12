@@ -1,12 +1,8 @@
-FROM mcr.microsoft.com/playwright/python:v1.48.0-jammy
-
+FROM python:3.12-slim
 WORKDIR /app
-
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-
-COPY . .
-
+COPY bot.py .
+ENV PORT=7860 PYTHONUNBUFFERED=1
 EXPOSE 7860
-
-CMD ["sh", "-c", "python -m http.server 7860 & python -u bot.py"]
+CMD ["python", "bot.py"]
