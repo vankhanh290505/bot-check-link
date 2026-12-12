@@ -368,41 +368,54 @@ def fetch_ig_private_media_api_sync(shortcode):
     return None
 
 
-def fetch_external_follower_tools_sync(username):
-    """Truy vấn các trang thống kê Instagram công khai không bị chặn IP."""
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-        "Accept": "application/json, text/html, */*",
-    }
-    # 1. API công khai của Blastup / MegaFamous
-    try:
-        r = requests.get(
-            f"https://blastup.com/api/instagram/profile?username={quote_plus(username)}",
-            headers=headers, timeout=4.0
-        )
-        if r.status_code == 200 and r.text:
-            data = r.json()
-            flw = data.get("followers") or data.get("follower_count") or (data.get("data") or {}).get("followers")
-            fn = data.get("full_name") or (data.get("data") or {}).get("full_name") or ""
-            if flw and int(flw) > 0:
-                return {"full_name": fn, "followers": int(flw)}
-    except Exception:
-        pass
+def fetch_ig_user_info_by_pk_sync(user_pk, username=""):
+    """Lấy số follow chuẩn xác trực tiếp bằng user_pk từ Instagram Mobile & GraphQL API."""
+    sid = load_active_sessionid()
+    if not sid:
+        return None
+    # 1. Endpoint Mobile API theo user_pk (cùng session với media/info đã hoạt động 100%)
+    if user_pk:
+        try:
+            r = requests.get(
+                f"https://i.instagram.com/api/v1/users/{user_pk}/info/",
+                headers={
+                    "User-Agent": "Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; samsung; SM-G991B; o1s; exynos2100; en_US; 458229258)",
+                    "X-IG-App-ID": "936619743392459",
+                    "Cookie": f"sessionid={sid};",
+                    "Accept": "*/*",
+                },
+                timeout=4.0
+            )
+            if r.status_code == 200:
+                u = (r.json().get("user")) or {}
+                flw = u.get("follower_count") or (u.get("edge_followed_by") or {}).get("count")
+                fn = u.get("full_name") or ""
+                if flw is not None and int(flw) > 0:
+                    return {"full_name": fn, "followers": int(flw)}
+        except Exception:
+            pass
 
-    # 2. API công khai của PathSocial / Inflact / Iganony
-    try:
-        r2 = requests.post(
-            "https://www.pathsocial.com/wp-admin/admin-ajax.php",
-            data={"action": "get_instagram_profile", "username": username},
-            headers=headers, timeout=4.0
-        )
-        if r2.status_code == 200 and r2.text:
-            m = re.search(r'"(?:followers|follower_count|edge_followed_by)"\s*:\s*"?(\d+)"?', r2.text)
-            if m and int(m.group(1)) > 0:
-                return {"full_name": "", "followers": int(m.group(1))}
-    except Exception:
-        pass
-
+    # 2. Endpoint Mobile API tìm kiếm chính xác username
+    if username:
+        try:
+            r2 = requests.get(
+                f"https://i.instagram.com/api/v1/users/web_profile_info/?username={quote_plus(username)}",
+                headers={
+                    "User-Agent": "Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; samsung; SM-G991B; o1s; exynos2100; en_US; 458229258)",
+                    "X-IG-App-ID": "936619743392459",
+                    "Cookie": f"sessionid={sid};",
+                    "Accept": "*/*",
+                },
+                timeout=4.0
+            )
+            if r2.status_code == 200:
+                u = ((r2.json().get("data") or {}).get("user")) or {}
+                flw = (u.get("edge_followed_by") or {}).get("count") or u.get("follower_count")
+                fn = u.get("full_name") or ""
+                if flw is not None and int(flw) > 0:
+                    return {"full_name": fn, "followers": int(flw)}
+        except Exception:
+            pass
     return None
 
 
@@ -499,7 +512,16 @@ async def enrich_profile_info(username, user_pk='', existing_fn='', existing_flw
     fn = existing_fn
     flw = existing_flw
 
-    # 1. Thử các công cụ thống kê Instagram công khai
+    # 1. Lấy trực tiếp bằng user_pk qua Mobile API (sử dụng đúng Cookie sessionid đã lấy được ngày đăng)
+    if not flw:
+        ig_u = await asyncio.to_thread(fetch_ig_user_info_by_pk_sync, user_pk, username)
+        if ig_u:
+            if not fn and ig_u.get("full_name"):
+                fn = ig_u["full_name"]
+            if ig_u.get("followers"):
+                flw = ig_u["followers"]
+
+    # 2. Thử các công cụ thống kê Instagram công khai
     if not flw:
         ext_res = await asyncio.to_thread(fetch_external_follower_tools_sync, username)
         if ext_res:
@@ -508,7 +530,7 @@ async def enrich_profile_info(username, user_pk='', existing_fn='', existing_flw
             if ext_res.get("followers"):
                 flw = ext_res["followers"]
 
-    # 2. Quét đồng thời Google & Bing (2 truy vấn chuẩn Instagram)
+    # 3. Quét đồng thời Google & Bing
     if not fn or not flw:
         q1 = quote_plus(f'site:instagram.com/{username}')
         q2 = quote_plus(f'"{username}" "Followers" site:instagram.com')
