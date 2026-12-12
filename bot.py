@@ -352,11 +352,13 @@ def extract_fullname_from_text(text, username=""):
     return None
 
 
-def extract_followers_from_text(text):
+def extract_followers_from_text(text, username=""):
+    """Trích xuất số followers chuẩn xác, chỉ lấy từ JSON Instagram hoặc cụm chuẩn gắn liền với @username."""
     if not text:
         return None
     clean = decode_unicode_escapes(text)
 
+    # 1. Lấy từ trường JSON chính thức của Instagram
     for pat in [
         r'"edge_followed_by"\s*:\s*\{\s*"count"\s*:\s*(\d+)',
         r'"follower_count"\s*:\s*(\d+)',
@@ -367,18 +369,39 @@ def extract_followers_from_text(text):
             if val > 0:
                 return val
 
-    for m in re.finditer(
-        r'([0-9][0-9.,]*\s*[KMBkmb]?|[0-9][0-9.,]*\s*(?:nghìn|triệu|tỷ)?)\s*(?:Followers|followers|người theo dõi)',
-        clean
-    ):
-        val = parse_follower_count(m.group(1))
+    # 2. Lấy từ cụm meta chuẩn của Instagram: "12.5K Followers, 300 Following, 50 Posts"
+    plain = re.sub(r'<[^>]+>', ' ', clean)
+    plain = re.sub(r'\s+', ' ', plain)
+
+    m_ig_meta = re.search(
+        r'([0-9][0-9.,]*\s*[KMBkmb]?)\s+Followers,\s+[0-9][0-9.,]*\s*[KMBkmb]?\s+Following',
+        plain, re.IGNORECASE
+    )
+    if m_ig_meta:
+        val = parse_follower_count(m_ig_meta.group(1))
         if val > 0:
             return val
+
+    # 3. Chỉ lấy số followers nằm trong vùng 250 ký tự quanh @username (tránh bắt nhầm số rác trên trang search)
+    if username:
+        for m_u in re.finditer(re.escape(username), plain, re.IGNORECASE):
+            start = max(0, m_u.start() - 120)
+            end = min(len(plain), m_u.end() + 260)
+            window = plain[start:end]
+            m_flw = re.search(
+                r'([0-9][0-9.,]*\s*[KMBkmb]?|[0-9][0-9.,]*\s*(?:nghìn|triệu|tỷ)?)\s*(?:Followers|followers|người theo dõi)',
+                window
+            )
+            if m_flw:
+                val = parse_follower_count(m_flw.group(1))
+                if val > 0:
+                    return val
+
     return None
 
 
 def fetch_ig_private_media_api_sync(shortcode):
-    """Gọi thẳng Mobile API nội bộ của Instagram bằng Cookie sessionid (siêu nhẹ, không bị chặn giao diện web)."""
+    """Gọi thẳng Mobile API nội bộ của Instagram bằng Cookie sessionid."""
     sid = load_active_sessionid()
     media_id = shortcode_to_media_id(shortcode)
     if not sid or not media_id:
@@ -402,40 +425,66 @@ def fetch_ig_private_media_api_sync(shortcode):
                 user = item.get("user") or {}
                 vn_tz = timezone(timedelta(hours=7))
                 p_date = datetime.fromtimestamp(int(taken_at), tz=vn_tz).strftime("%d/%m/%Y") if taken_at else "N/A"
+                flw = user.get("follower_count") or (user.get("edge_followed_by") or {}).get("count")
                 return {
                     "post_date": p_date,
                     "username": user.get("username") or "",
                     "full_name": user.get("full_name") or "",
+                    "user_pk": str(user.get("pk") or user.get("id") or ""),
+                    "followers": int(flw) if flw else None,
                 }
     except Exception:
         pass
     return None
 
 
-def fetch_ig_private_user_api_sync(username):
-    """Lấy thông tin tài khoản và số followers qua API nội bộ Instagram."""
+def fetch_ig_private_user_api_sync(username, user_pk=""):
+    """Lấy thông tin tài khoản và số followers chính xác qua các endpoint API nội bộ Instagram."""
     sid = load_active_sessionid()
-    if not sid or not username:
+    if not sid:
         return None
-    url = f"https://i.instagram.com/api/v1/users/web_profile_info/?username={username}"
-    headers = {
+
+    mobile_headers = {
         "User-Agent": "Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; samsung; SM-G991B; o1s; exynos2100; en_US; 458229258)",
         "X-IG-App-ID": "936619743392459",
         "Cookie": f"sessionid={sid};",
         "Accept": "*/*",
     }
-    try:
-        r = requests.get(url, headers=headers, timeout=4.0)
-        if r.status_code == 200:
-            user = ((r.json().get("data") or {}).get("user")) or {}
-            if user:
-                flw = (user.get("edge_followed_by") or {}).get("count") or user.get("follower_count")
-                return {
-                    "full_name": user.get("full_name") or "",
-                    "followers": int(flw) if flw else None
-                }
-    except Exception:
-        pass
+
+    # 1. Nếu có sẵn user_pk từ API bài viết -> gọi thẳng endpoint /api/v1/users/{pk}/info/ (tỷ lệ trúng 99%)
+    if user_pk:
+        try:
+            r_pk = requests.get(f"https://i.instagram.com/api/v1/users/{user_pk}/info/", headers=mobile_headers, timeout=4.0)
+            if r_pk.status_code == 200:
+                u_obj = (r_pk.json().get("user")) or {}
+                if u_obj:
+                    flw = u_obj.get("follower_count") or (u_obj.get("edge_followed_by") or {}).get("count")
+                    if flw:
+                        return {
+                            "full_name": u_obj.get("full_name") or "",
+                            "followers": int(flw)
+                        }
+        except Exception:
+            pass
+
+    # 2. Gọi endpoint web_profile_info qua cả i.instagram.com và www.instagram.com
+    if username:
+        for host in ["https://i.instagram.com", "https://www.instagram.com"]:
+            try:
+                url = f"{host}/api/v1/users/web_profile_info/?username={username}"
+                r = requests.get(url, headers=mobile_headers, timeout=4.0)
+                if r.status_code == 200:
+                    user = ((r.json().get("data") or {}).get("user")) or {}
+                    if user:
+                        flw = (user.get("edge_followed_by") or {}).get("count") or user.get("follower_count")
+                        if flw:
+                            return {
+                                "full_name": user.get("full_name") or "",
+                                "followers": int(flw)
+                            }
+            except Exception:
+                pass
+
     return None
 
 
@@ -478,8 +527,8 @@ def parse_post_blob(blob, target_username, post_date, found_fn, found_flw):
             post_date = d_found
     if not found_fn and target_username:
         found_fn = extract_fullname_from_text(blob, target_username)
-    if not found_flw:
-        found_flw = extract_followers_from_text(blob)
+    if not found_flw and target_username:
+        found_flw = extract_followers_from_text(blob, target_username)
     return target_username, post_date, found_fn, found_flw
 
 
@@ -498,6 +547,7 @@ async def scrape_single_instagram_url(stt, url):
     post_date = 'N/A'
     found_fn = None
     found_flw = None
+    user_pk = ""
 
     if media_match:
         shortcode = media_match.group(1)
@@ -515,8 +565,12 @@ async def scrape_single_instagram_url(stt, url):
                 target_username = api_res["username"]
             if api_res.get("full_name") and not found_fn:
                 found_fn = api_res["full_name"]
+            if api_res.get("user_pk"):
+                user_pk = api_res["user_pk"]
+            if api_res.get("followers"):
+                found_flw = api_res["followers"]
 
-        # Lớp 2: Nếu thiếu ngày đăng hoặc username, quét song song Embed & Search Engines (không dùng Chromium)
+        # Lớp 2: Nếu thiếu ngày đăng hoặc username, quét song song Embed & Search Engines
         if post_date == 'N/A' or not target_username:
             q_sc = quote_plus(f'"{shortcode}" instagram')
             emb_cap_html, b_search, br_search, ddg_search = await asyncio.gather(
@@ -546,13 +600,14 @@ async def scrape_single_instagram_url(stt, url):
         'stt': stt,
         'url': url,
         'username': target_username or '',
+        'user_pk': user_pk,
         'full_name': found_fn or '',
         'followers': found_flw,
         'post_date': post_date
     }
 
 
-async def enrich_profile_info(username, existing_fn='', existing_flw=None):
+async def enrich_profile_info(username, user_pk='', existing_fn='', existing_flw=None):
     if not username:
         return existing_fn or 'N/A', format_followers(existing_flw)
 
@@ -562,28 +617,29 @@ async def enrich_profile_info(username, existing_fn='', existing_flw=None):
     if fn and flw:
         return fn, format_followers(flw)
 
-    # Lớp 1: Gọi Mobile API Profile của Instagram bằng Cookie sessionid
-    api_prof = await asyncio.to_thread(fetch_ig_private_user_api_sync, username)
+    # Lớp 1: Gọi Mobile/Web API Profile của Instagram bằng user_pk hoặc username + Cookie sessionid
+    api_prof = await asyncio.to_thread(fetch_ig_private_user_api_sync, username, user_pk)
     if api_prof:
         if not fn and api_prof.get("full_name"):
             fn = api_prof["full_name"]
         if not flw and api_prof.get("followers"):
             flw = api_prof["followers"]
 
-    # Lớp 2: Quét dự phòng qua công cụ tìm kiếm nếu vẫn thiếu followers
+    # Lớp 2: Quét dự phòng qua công cụ tìm kiếm (đã lọc chặt chỉ lấy cụm gắn liền @username)
     if not fn or not flw:
-        q_prof = quote_plus(f'"@{username}" instagram followers')
-        b_html, br_html = await asyncio.gather(
+        q_prof = quote_plus(f'site:instagram.com "{username}" "Followers"')
+        b_html, br_html, ddg_html = await asyncio.gather(
             fetch_url_http_fast(f"https://www.bing.com/search?q={q_prof}", 3.0),
-            fetch_url_http_fast(f"https://search.brave.com/search?q={q_prof}", 3.0)
+            fetch_url_http_fast(f"https://search.brave.com/search?q={q_prof}", 3.0),
+            fetch_url_http_fast(f"https://html.duckduckgo.com/html/?q={q_prof}", 3.0)
         )
-        for html_blob in [b_html, br_html]:
+        for html_blob in [b_html, br_html, ddg_html]:
             if not html_blob:
                 continue
             if not fn:
                 fn = extract_fullname_from_text(html_blob, username)
             if not flw:
-                flw = extract_followers_from_text(html_blob)
+                flw = extract_followers_from_text(html_blob, username)
 
     return fn or username, format_followers(flw)
 
@@ -693,8 +749,15 @@ async def process_batch_urls(stt_url_list, filter_enabled, token=None, chat_id=N
         un = it['username'].lower()
         if un:
             if un not in unique_usernames:
-                unique_usernames[un] = {'raw_un': it['username'], 'fn': it['full_name'], 'flw': it['followers']}
+                unique_usernames[un] = {
+                    'raw_un': it['username'],
+                    'user_pk': it.get('user_pk', ''),
+                    'fn': it['full_name'],
+                    'flw': it['followers']
+                }
             else:
+                if not unique_usernames[un]['user_pk'] and it.get('user_pk'):
+                    unique_usernames[un]['user_pk'] = it['user_pk']
                 if not unique_usernames[un]['fn'] and it['full_name']:
                     unique_usernames[un]['fn'] = it['full_name']
                 if not unique_usernames[un]['flw'] and it['followers']:
@@ -704,7 +767,7 @@ async def process_batch_urls(stt_url_list, filter_enabled, token=None, chat_id=N
 
     async def fetch_prof(un_key, info):
         async with prof_sem:
-            fn, flw_fmt = await enrich_profile_info(info['raw_un'], info['fn'], info['flw'])
+            fn, flw_fmt = await enrich_profile_info(info['raw_un'], info['user_pk'], info['fn'], info['flw'])
             return un_key, fn, flw_fmt
 
     prof_results = await asyncio.gather(*(fetch_prof(k, v) for k, v in unique_usernames.items()))
