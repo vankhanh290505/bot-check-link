@@ -301,28 +301,47 @@ def extract_fullname_from_text(text, username=""):
     return None
 
 
-def extract_followers_from_search_html(html_text, username=""):
+def extract_followers_from_html_smart(html_text, username=""):
     if not html_text:
         return None
     clean = decode_unicode_escapes(html_text)
+    for pat in [
+        r'"edge_followed_by"\s*:\s*\{\s*"count"\s*:\s*(\d+)',
+        r'"follower_count"\s*:\s*(\d+)',
+        r'"followers_count"\s*:\s*(\d+)',
+        r'"followers"\s*:\s*"?([0-9.,]+[KMBkmb]?)"?',
+    ]:
+        m = re.search(pat, clean, re.IGNORECASE)
+        if m:
+            val = parse_follower_count(m.group(1))
+            if val > 0 and val != 20:
+                return val
+
     plain = re.sub(r'<[^>]+>', ' ', clean)
     plain = re.sub(r'\s+', ' ', plain)
 
-    # 1. Mẫu chuẩn Instagram trên Google/Bing: "12.5K Followers, 300 Following" hoặc "12,5 N người theo dõi"
+    # 1. Mẫu chuẩn trên Google / Bing / DuckDuckGo: "12.5K Followers, 300 Following" hoặc "12,5 N người theo dõi"
     for m in re.finditer(
-        r'([0-9][0-9.,]*\s*(?:[KMBkmb]|nghìn|triệu|tỷ|N|TR)?)\s+(?:Followers|followers|người theo dõi)(?:\s*,|\s*-|\s*•|\s*\||\s+on\s+Instagram|\s+trên\s+Instagram)',
+        r'([0-9][0-9.,]*\s*(?:[KMBkmb]|nghìn|triệu|tỷ|N|TR)?)\s+(?:Followers|followers|người theo dõi)(?:\s*,|\s*-|\s*•|\s*\||\s+on\s+Instagram|\s+trên\s+Instagram|\s+Following)',
         plain, re.IGNORECASE
     ):
-        ctx = plain[max(0, m.start() - 500):min(len(plain), m.end() + 500)].lower()
+        ctx = plain[max(0, m.start() - 600):min(len(plain), m.end() + 600)].lower()
         if not username or username.lower() in ctx:
             val = parse_follower_count(m.group(1))
             if val > 0 and val != 20:
                 return val
 
-    # 2. Bất kỳ cụm "X Followers" / "X người theo dõi" nào xuất hiện trong phạm vi 600 ký tự quanh username
+    # 2. Cụm "Followers: 12.5K" trên các trang thống kê công khai
+    m_rev = re.search(r'(?:Followers|Người theo dõi)\s*[:\-]?\s*([0-9][0-9.,]*\s*[KMBkmb]?)', plain, re.IGNORECASE)
+    if m_rev:
+        val = parse_follower_count(m_rev.group(1))
+        if val > 0 and val != 20:
+            return val
+
+    # 3. Bất kỳ cụm "X Followers" nào trong phạm vi 500 ký tự quanh username
     if username:
         for m_u in re.finditer(re.escape(username), plain, re.IGNORECASE):
-            window = plain[max(0, m_u.start() - 600):min(len(plain), m_u.end() + 600)]
+            window = plain[max(0, m_u.start() - 500):min(len(plain), m_u.end() + 500)]
             for m_flw in re.finditer(
                 r'([0-9][0-9.,]*\s*(?:[KMBkmb]|nghìn|triệu|tỷ|N|TR)?)\s*(?:Followers|followers|người theo dõi)\b',
                 window, re.IGNORECASE
@@ -369,23 +388,18 @@ def fetch_ig_private_media_api_sync(shortcode):
 
 
 def fetch_ig_user_info_by_pk_sync(user_pk, username=""):
-    """Lấy số follow chuẩn xác trực tiếp bằng user_pk từ Instagram Mobile & GraphQL API."""
     sid = load_active_sessionid()
     if not sid:
         return None
-    # 1. Endpoint Mobile API theo user_pk (cùng session với media/info đã hoạt động 100%)
+    headers = {
+        "User-Agent": "Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; samsung; SM-G991B; o1s; exynos2100; en_US; 458229258)",
+        "X-IG-App-ID": "936619743392459",
+        "Cookie": f"sessionid={sid};",
+        "Accept": "*/*",
+    }
     if user_pk:
         try:
-            r = requests.get(
-                f"https://i.instagram.com/api/v1/users/{user_pk}/info/",
-                headers={
-                    "User-Agent": "Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; samsung; SM-G991B; o1s; exynos2100; en_US; 458229258)",
-                    "X-IG-App-ID": "936619743392459",
-                    "Cookie": f"sessionid={sid};",
-                    "Accept": "*/*",
-                },
-                timeout=4.0
-            )
+            r = requests.get(f"https://i.instagram.com/api/v1/users/{user_pk}/info/", headers=headers, timeout=3.5)
             if r.status_code == 200:
                 u = (r.json().get("user")) or {}
                 flw = u.get("follower_count") or (u.get("edge_followed_by") or {}).get("count")
@@ -394,20 +408,9 @@ def fetch_ig_user_info_by_pk_sync(user_pk, username=""):
                     return {"full_name": fn, "followers": int(flw)}
         except Exception:
             pass
-
-    # 2. Endpoint Mobile API tìm kiếm chính xác username
     if username:
         try:
-            r2 = requests.get(
-                f"https://i.instagram.com/api/v1/users/web_profile_info/?username={quote_plus(username)}",
-                headers={
-                    "User-Agent": "Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; samsung; SM-G991B; o1s; exynos2100; en_US; 458229258)",
-                    "X-IG-App-ID": "936619743392459",
-                    "Cookie": f"sessionid={sid};",
-                    "Accept": "*/*",
-                },
-                timeout=4.0
-            )
+            r2 = requests.get(f"https://i.instagram.com/api/v1/users/web_profile_info/?username={quote_plus(username)}", headers=headers, timeout=3.5)
             if r2.status_code == 200:
                 u = ((r2.json().get("data") or {}).get("user")) or {}
                 flw = (u.get("edge_followed_by") or {}).get("count") or u.get("follower_count")
@@ -420,15 +423,15 @@ def fetch_ig_user_info_by_pk_sync(user_pk, username=""):
 
 
 HTTP_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
 }
 
 
-def fetch_http_sync(url, timeout_sec=4.0):
+def fetch_http_sync(url, timeout_sec=4.0, custom_headers=None):
     try:
-        r = requests.get(url, headers=HTTP_HEADERS, timeout=timeout_sec, allow_redirects=True)
+        r = requests.get(url, headers=custom_headers or HTTP_HEADERS, timeout=timeout_sec, allow_redirects=True)
         if r.status_code == 200 and r.text:
             return r.text
     except Exception:
@@ -436,8 +439,8 @@ def fetch_http_sync(url, timeout_sec=4.0):
     return ""
 
 
-async def fetch_url_http_fast(url, timeout_sec=4.0):
-    return await asyncio.to_thread(fetch_http_sync, url, timeout_sec)
+async def fetch_url_http_fast(url, timeout_sec=4.0, custom_headers=None):
+    return await asyncio.to_thread(fetch_http_sync, url, timeout_sec, custom_headers)
 
 
 async def scrape_single_instagram_url(stt, url):
@@ -512,7 +515,7 @@ async def enrich_profile_info(username, user_pk='', existing_fn='', existing_flw
     fn = existing_fn
     flw = existing_flw
 
-    # 1. Lấy trực tiếp bằng user_pk qua Mobile API (sử dụng đúng Cookie sessionid đã lấy được ngày đăng)
+    # 1. Thử lấy qua Instagram Mobile API (nếu IP không chặn)
     if not flw:
         ig_u = await asyncio.to_thread(fetch_ig_user_info_by_pk_sync, user_pk, username)
         if ig_u:
@@ -521,31 +524,39 @@ async def enrich_profile_info(username, user_pk='', existing_fn='', existing_flw
             if ig_u.get("followers"):
                 flw = ig_u["followers"]
 
-    # 2. Thử các công cụ thống kê Instagram công khai
-    if not flw:
-        ext_res = await asyncio.to_thread(fetch_external_follower_tools_sync, username)
-        if ext_res:
-            if not fn and ext_res.get("full_name"):
-                fn = ext_res["full_name"]
-            if ext_res.get("followers"):
-                flw = ext_res["followers"]
-
-    # 3. Quét đồng thời Google & Bing
+    # 2. Quét đồng thời 6 nguồn công khai không chặn IP Server (Public Viewers + DuckDuckGo Lite + Bing + Google)
     if not fn or not flw:
         q1 = quote_plus(f'site:instagram.com/{username}')
-        q2 = quote_plus(f'"{username}" "Followers" site:instagram.com')
-        g1, b1, b2 = await asyncio.gather(
-            fetch_url_http_fast(f"https://www.google.com/search?q={q1}&hl=en", 4.0),
-            fetch_url_http_fast(f"https://www.bing.com/search?q={q1}", 4.0),
-            fetch_url_http_fast(f"https://www.bing.com/search?q={q2}", 4.0)
+        q2 = quote_plus(f'"{username}" "Followers" instagram')
+        ddg_headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Gecko/20100101 Firefox/126.0",
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
+        ddg_task = asyncio.to_thread(
+            lambda: requests.post("https://html.duckduckgo.com/html/", data={"q": f'site:instagram.com/{username}'}, headers=ddg_headers, timeout=4.0).text
         )
-        for html_blob in [g1, b1, b2]:
-            if not html_blob:
+        urls_to_try = [
+            f"https://www.google.com/search?q={q1}&hl=en",
+            f"https://www.bing.com/search?q={q1}",
+            f"https://www.bing.com/search?q={q2}",
+            f"https://www.picuki.com/profile/{username}",
+            f"https://imginn.com/{username}/",
+            f"https://greatfon.com/v/{username}",
+        ]
+        results = await asyncio.gather(
+            ddg_task,
+            *(fetch_url_http_fast(u, 4.0) for u in urls_to_try),
+            return_exceptions=True
+        )
+        for html_blob in results:
+            if not isinstance(html_blob, str) or not html_blob:
                 continue
             if not fn:
                 fn = extract_fullname_from_text(html_blob, username)
             if not flw:
-                flw = extract_followers_from_search_html(html_blob, username)
+                flw = extract_followers_from_html_smart(html_blob, username)
+            if fn and flw:
+                break
 
     if flw and flw > 0:
         cache[u_key] = {"full_name": fn or username, "followers": flw}
