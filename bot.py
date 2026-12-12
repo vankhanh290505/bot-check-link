@@ -140,15 +140,21 @@ def extract_stt_and_urls(text):
 def parse_follower_count(raw_str):
     if not raw_str:
         return 0
-    s = str(raw_str).strip().upper().replace(',', '').replace(' ', '')
+    s = str(raw_str).strip().upper()
+    s = s.replace('TRIỆU', 'M').replace('TR', 'M').replace('NGHÌN', 'K').replace('TỶ', 'B')
+    # Xử lý dấu phẩy thập phân kiểu Việt/Âu (vd: 12,5K hoặc 12,5 N) vs dấu phân cách hàng nghìn (12,500)
+    if re.search(r'[KMBN]$', s):
+        s = s.replace(',', '.').replace(' ', '')
+    else:
+        s = s.replace(',', '').replace('.', '').replace(' ', '')
     try:
-        if s.endswith('M') or 'TR' in s:
+        if s.endswith('M'):
             num = float(re.sub(r'[^0-9.]', '', s))
             return int(num * 1_000_000)
-        elif s.endswith('K') or 'N' in s:
+        elif s.endswith('K') or s.endswith('N'):
             num = float(re.sub(r'[^0-9.]', '', s))
             return int(num * 1_000)
-        elif s.endswith('B') or 'T' in s:
+        elif s.endswith('B') or s.endswith('T'):
             num = float(re.sub(r'[^0-9.]', '', s))
             return int(num * 1_000_000_000)
         else:
@@ -177,7 +183,14 @@ def decode_unicode_escapes(text):
         text = re.sub(r'\\u([0-9a-fA-F]{4})', lambda m: chr(int(m.group(1), 16)), text)
     except Exception:
         pass
-    return text.replace('\\/', '/').replace('&amp;', '&').replace('&quot;', '"').replace('&#039;', "'")
+    return (
+        text.replace('\\/', '/')
+        .replace('\\"', '"')
+        .replace('&amp;', '&')
+        .replace('&quot;', '"')
+        .replace('&#039;', "'")
+        .replace('&#x27;', "'")
+    )
 
 
 MONTH_MAP = {
@@ -293,53 +306,64 @@ def extract_followers_from_text(text, username="", is_direct_profile_page=False)
         return None
     clean = decode_unicode_escapes(text)
 
+    # 1. Bắt mọi biến thể JSON bên trong trang Instagram / Embed HTML (620KB)
     for pat in [
         r'"edge_followed_by"\s*:\s*\{\s*"count"\s*:\s*(\d+)',
         r'"follower_count"\s*:\s*(\d+)',
         r'"followers_count"\s*:\s*(\d+)',
+        r'"userInteractionCount"\s*:\s*"?(\d+)"?',
+        r'"followers"\s*:\s*"?([0-9][0-9.,]*\s*[KMBkmb]?)"?',
     ]:
         m = re.search(pat, clean)
         if m:
-            val = int(m.group(1))
+            val = parse_follower_count(m.group(1))
             if val > 0:
                 return val
 
-    for m_meta in re.finditer(r'content=["\']([^"\']*?Followers[^"\']*?)["\']', clean, re.IGNORECASE):
+    # 2. Thẻ Meta Description chuẩn của Instagram (cả tiếng Anh lẫn tiếng Việt)
+    for m_meta in re.finditer(r'content=["\']([^"\']*?(?:Followers|người theo dõi)[^"\']*?)["\']', clean, re.IGNORECASE):
         meta_txt = m_meta.group(1)
         if is_direct_profile_page or not username or username.lower() in meta_txt.lower():
-            m_num = re.search(r'([0-9][0-9.,]*\s*[KMBkmb]?)\s*Followers', meta_txt, re.IGNORECASE)
+            m_num = re.search(
+                r'([0-9][0-9.,]*\s*(?:[KMBkmb]|nghìn|triệu|tỷ|N|TR)?)\s*(?:Followers|người theo dõi)',
+                meta_txt, re.IGNORECASE
+            )
             if m_num:
                 val = parse_follower_count(m_num.group(1))
                 if val > 0 and val != 20:
                     return val
 
+    # 3. Văn bản hiển thị trực tiếp (loại bỏ thẻ HTML)
     plain = re.sub(r'<[^>]+>', ' ', clean)
     plain = re.sub(r'\s+', ' ', plain)
 
     if is_direct_profile_page:
-        m_dir = re.search(
-            r'([0-9][0-9.,]*\s*[KMBkmb]?|[0-9][0-9.,]*\s*(?:nghìn|triệu|tỷ)?)\s*(?:Followers|followers|người theo dõi)',
+        # Trên trang /embed/ của Instagram thường hiển thị "123K followers" hoặc "12,345 followers"
+        for m_dir in re.finditer(
+            r'([0-9][0-9.,]*\s*(?:[KMBkmb]|nghìn|triệu|tỷ|N|TR)?)\s*(?:Followers|followers|người theo dõi)\b',
             plain
-        )
-        if m_dir:
+        ):
             val = parse_follower_count(m_dir.group(1))
             if val > 0 and val != 20:
                 return val
 
+    # 4. Cụm chuẩn Instagram trên Google/Bing ("12.5K Followers, 300 Following" hoặc "12,5 N người theo dõi, 300 đang theo dõi")
     for m_ig_meta in re.finditer(
-        r'([0-9][0-9.,]*\s*[KMBkmb]?)\s+Followers,\s+[0-9][0-9.,]*\s*[KMBkmb]?\s+Following',
+        r'([0-9][0-9.,]*\s*(?:[KMBkmb]|nghìn|triệu|tỷ|N|TR)?)\s+(?:Followers|người theo dõi),\s+[0-9][0-9.,]*\s*(?:[KMBkmb]|nghìn|triệu|tỷ|N|TR)?\s+(?:Following|đang theo dõi)',
         plain, re.IGNORECASE
     ):
-        if not username or username.lower() in plain[max(0, m_ig_meta.start() - 350):min(len(plain), m_ig_meta.end() + 350)].lower():
+        ctx = plain[max(0, m_ig_meta.start() - 400):min(len(plain), m_ig_meta.end() + 400)].lower()
+        if not username or username.lower() in ctx:
             val = parse_follower_count(m_ig_meta.group(1))
             if val > 0 and val != 20:
                 return val
 
+    # 5. Tìm số followers nằm gần @username hoặc link instagram.com/username trên kết quả Search
     if username:
         for m_u in re.finditer(rf'(?:@|instagram\.com/){re.escape(username)}\b', plain, re.IGNORECASE):
-            window = plain[max(0, m_u.start() - 300):min(len(plain), m_u.end() + 300)]
+            window = plain[max(0, m_u.start() - 350):min(len(plain), m_u.end() + 350)]
             m_flw = re.search(
-                r'([0-9][0-9.,]*\s*[KMBkmb]?|[0-9][0-9.,]*\s*(?:nghìn|triệu|tỷ)?)\s*(?:Followers|followers|người theo dõi)',
+                r'([0-9][0-9.,]*\s*(?:[KMBkmb]|nghìn|triệu|tỷ|N|TR)?)\s*(?:Followers|followers|người theo dõi)',
                 window
             )
             if m_flw:
@@ -391,37 +415,45 @@ def fetch_ig_private_user_api_sync(username, user_pk="", debug_logs=None):
         if debug_logs is not None:
             debug_logs.append(msg)
 
+    # 1. Ưu tiên đọc trang Embed Profile chính chủ Instagram (luôn trả HTTP 200 ~620KB)
     if username:
-        for bot_ua, label in [
-            ("facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)", "FB_Crawler"),
-            ("TelegramBot (like TwitterBot)", "TG_Crawler"),
-        ]:
-            try:
-                r_og = requests.get(
-                    f"https://www.instagram.com/{username}/",
-                    headers={"User-Agent": bot_ua, "Accept-Language": "en-US,en;q=0.9"},
-                    timeout=3.5
-                )
-                log_d(f"{label}: HTTP {r_og.status_code} ({len(r_og.text)}B)")
-                if r_og.status_code == 200 and r_og.text:
-                    flw_og = extract_followers_from_text(r_og.text, username, is_direct_profile_page=True)
-                    fn_og = extract_fullname_from_text(r_og.text, username)
-                    if flw_og:
-                        return {"full_name": fn_og or "", "followers": flw_og}
-            except Exception as e:
-                log_d(f"{label} Err: {type(e).__name__}")
+        try:
+            r_emb = requests.get(
+                f"https://www.instagram.com/{username}/embed/",
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+                    "Accept-Language": "en-US,en;q=0.9",
+                },
+                timeout=4.0
+            )
+            log_d(f"Embed_Prof: HTTP {r_emb.status_code} ({len(r_emb.text)}B)")
+            if r_emb.status_code == 200 and r_emb.text:
+                flw_emb = extract_followers_from_text(r_emb.text, username, is_direct_profile_page=True)
+                fn_emb = extract_fullname_from_text(r_emb.text, username)
+                if flw_emb:
+                    return {"full_name": fn_emb or "", "followers": flw_emb}
+                elif debug_logs is not None:
+                    # Ghi lại đoạn text quanh chữ follower trong Embed HTML để bắt chết nếu format lạ
+                    clean_e = decode_unicode_escapes(r_emb.text)
+                    m_snip = re.search(r'.{0,60}follow.{0,60}', clean_e, re.IGNORECASE)
+                    if m_snip:
+                        log_d(f"Embed_Snip: {m_snip.group(0).strip()[:100]}")
+        except Exception as e:
+            log_d(f"Embed_Prof Err: {type(e).__name__}")
 
-    mobile_headers = {
-        "User-Agent": "Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; samsung; SM-G991B; o1s; exynos2100; en_US; 458229258)",
-        "X-IG-App-ID": "936619743392459",
-        "Accept": "*/*",
-    }
-    if sid:
-        mobile_headers["Cookie"] = f"sessionid={sid};"
-
+    # 2. Gọi Mobile API bằng user_pk + sessionid
     if user_pk and sid:
         try:
-            r_pk = requests.get(f"https://i.instagram.com/api/v1/users/{user_pk}/info/", headers=mobile_headers, timeout=3.5)
+            r_pk = requests.get(
+                f"https://i.instagram.com/api/v1/users/{user_pk}/info/",
+                headers={
+                    "User-Agent": "Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; samsung; SM-G991B; o1s; exynos2100; en_US; 458229258)",
+                    "X-IG-App-ID": "936619743392459",
+                    "Cookie": f"sessionid={sid};",
+                    "Accept": "*/*",
+                },
+                timeout=3.5
+            )
             log_d(f"UserPK_API: HTTP {r_pk.status_code}")
             if r_pk.status_code == 200:
                 u_obj = (r_pk.json().get("user")) or {}
@@ -430,36 +462,6 @@ def fetch_ig_private_user_api_sync(username, user_pk="", debug_logs=None):
                     return {"full_name": u_obj.get("full_name") or "", "followers": int(flw)}
         except Exception as e:
             log_d(f"UserPK_API Err: {type(e).__name__}")
-
-    if username:
-        try:
-            r_wp = requests.get(
-                f"https://i.instagram.com/api/v1/users/web_profile_info/?username={username}",
-                headers=mobile_headers, timeout=3.5
-            )
-            log_d(f"WebProfile_API: HTTP {r_wp.status_code}")
-            if r_wp.status_code == 200:
-                user = ((r_wp.json().get("data") or {}).get("user")) or {}
-                flw = (user.get("edge_followed_by") or {}).get("count") or user.get("follower_count")
-                if flw:
-                    return {"full_name": user.get("full_name") or "", "followers": int(flw)}
-        except Exception as e:
-            log_d(f"WebProfile_API Err: {type(e).__name__}")
-
-        try:
-            r_emb = requests.get(
-                f"https://www.instagram.com/{username}/embed/",
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/125.0.0.0 Safari/537.36"},
-                timeout=3.5
-            )
-            log_d(f"Embed_Prof: HTTP {r_emb.status_code} ({len(r_emb.text)}B)")
-            if r_emb.status_code == 200 and r_emb.text:
-                flw_emb = extract_followers_from_text(r_emb.text, username, is_direct_profile_page=True)
-                fn_emb = extract_fullname_from_text(r_emb.text, username)
-                if flw_emb:
-                    return {"full_name": fn_emb or "", "followers": flw_emb}
-        except Exception as e:
-            log_d(f"Embed_Prof Err: {type(e).__name__}")
 
     return None
 
@@ -557,7 +559,7 @@ async def enrich_profile_info(username, user_pk='', existing_fn='', existing_flw
 
     u_key = username.lower()
     cache = load_profile_cache()
-    if not debug_logs and u_key in cache and cache[u_key].get("followers"):
+    if debug_logs is None and u_key in cache and cache[u_key].get("followers"):
         c_item = cache[u_key]
         return existing_fn or c_item.get("full_name") or username, format_followers(c_item["followers"])
 
@@ -575,16 +577,14 @@ async def enrich_profile_info(username, user_pk='', existing_fn='', existing_flw
     if not fn or not flw:
         q_prof = quote_plus(f'site:instagram.com/{username}')
         q_prof2 = quote_plus(f'"@{username}" "Followers" instagram')
-        g_html, b_html, br_html, ddg_html, yh_html = await asyncio.gather(
-            fetch_url_http_fast(f"https://www.google.com/search?q={q_prof}&hl=en", 3.0),
-            fetch_url_http_fast(f"https://www.bing.com/search?q={q_prof}", 3.0),
-            fetch_url_http_fast(f"https://search.brave.com/search?q={q_prof}", 3.0),
-            fetch_url_http_fast(f"https://html.duckduckgo.com/html/?q={q_prof2}", 3.0),
-            fetch_url_http_fast(f"https://search.yahoo.com/search?p={q_prof}", 3.0)
+        g_html, b_html, b2_html = await asyncio.gather(
+            fetch_url_http_fast(f"https://www.google.com/search?q={q_prof}&hl=en", 3.5),
+            fetch_url_http_fast(f"https://www.bing.com/search?q={q_prof}", 3.5),
+            fetch_url_http_fast(f"https://www.bing.com/search?q={q_prof2}", 3.5)
         )
         if debug_logs is not None:
-            debug_logs.append(f"Search: G={len(g_html)} B={len(b_html)} Br={len(br_html)} DDG={len(ddg_html)} YH={len(yh_html)}")
-        for html_blob in [g_html, b_html, br_html, ddg_html, yh_html]:
+            debug_logs.append(f"Search: G={len(g_html)} B1={len(b_html)} B2={len(b2_html)}")
+        for html_blob in [g_html, b_html, b2_html]:
             if not html_blob:
                 continue
             if not fn:
