@@ -1,291 +1,680 @@
-import os, re, json, time, logging, sys, getpass, stat, tempfile
-from pathlib import Path
-from datetime import datetime, date, timezone, timedelta
-from decimal import Decimal, InvalidOperation
-from urllib.parse import urlsplit, urlunsplit, quote
-from html.parser import HTMLParser
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
+import re
+import os
+import sys
+import time
+import json
+import html
+import signal
+import calendar
 import requests
+import asyncio
+from urllib.parse import quote_plus
+from datetime import datetime, timezone, timedelta, date
+from playwright.async_api import async_playwright
 
-VN = timezone(timedelta(hours=7))
-LOG = logging.getLogger('bot')
-ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
-HOSTS = {'instagram.com':'Instagram','www.instagram.com':'Instagram','m.instagram.com':'Instagram', 'facebook.com':'Facebook','www.facebook.com':'Facebook','m.facebook.com':'Facebook','fb.watch':'Facebook','threads.net':'Threads','www.threads.net':'Threads','threads.com':'Threads','www.threads.com':'Threads'}
-CONFIG = Path.home() / '.config' / 'telegram-social-bot' / 'config.json'
-CONFIG_KEYS = ('TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID', 'IG_SESSIONID')
+PID_FILE = "/tmp/telegram_bot_scraper.pid"
+VN_TZ = timezone(timedelta(hours=7))
 
-def load_config(path=None):
-    path = Path(path or CONFIG)
-    if not path.exists(): return
-    if path.is_symlink() or not path.is_file():
-        raise SystemExit('Tệp cấu hình không an toàn.')
-    if os.name == 'posix' and stat.S_IMODE(path.stat().st_mode) & 0o077:
-        raise SystemExit('Tệp cấu hình phải có quyền 600.')
-    try:
-        data = json.loads(path.read_text(encoding='utf-8'))
-        if not isinstance(data, dict): raise ValueError()
-        for k in CONFIG_KEYS:
-            if isinstance(data.get(k), str):
-                os.environ[k] = data[k].strip()
-    except (OSError, ValueError):
-        raise SystemExit('Không đọc được cấu hình. Chạy --configure để thiết lập lại.') from None
 
-def configure(path=None):
-    path = Path(path or CONFIG)
-    if not sys.stdin.isatty(): raise SystemExit('Cần chạy --configure trong Terminal tương tác.')
-    load_config(path)
-    data = {}
-    print('Không gửi thông tin đăng nhập qua Telegram. Enter giữ cấu hình hiện có.')
-    data['TELEGRAM_BOT_TOKEN'] = getpass.getpass('Telegram Bot Token mới (ẩn): ').strip() or os.getenv('TELEGRAM_BOT_TOKEN','').strip()
-    data['TELEGRAM_CHAT_ID'] = input('Chat ID cá nhân (Enter giữ ID hiện có): ').strip() or os.getenv('TELEGRAM_CHAT_ID','').strip()
-    data['IG_SESSIONID'] = getpass.getpass('IG_SESSIONID được phép sử dụng (ẩn, Enter giữ hoặc bỏ trống): ').strip() or os.getenv('IG_SESSIONID','').strip()
-    if not re.fullmatch(r'\d+:[A-Za-z0-9_-]+',data['TELEGRAM_BOT_TOKEN']) or not data['TELEGRAM_CHAT_ID'].isdigit():
-        raise SystemExit('Token hoặc Chat ID không đúng định dạng; chưa lưu.')
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if path.parent.is_symlink(): raise SystemExit('Thư mục cấu hình không an toàn.')
-    if os.name == 'posix': path.parent.chmod(0o700)
-    fd, tmp = tempfile.mkstemp(prefix='.config-',dir=path.parent)
-    try:
-        with os.fdopen(fd,'w',encoding='utf-8') as f: json.dump(data,f)
-        os.replace(tmp,path)
-    finally:
-        if os.path.exists(tmp): os.unlink(tmp)
-    print('Đã lưu cấu hình riêng. Chưa xác minh quyền truy cập Instagram.')
-
-def check_config():
-    load_config()
-    for k in CONFIG_KEYS:
-        print(k + ': ' + ('DA CAU HINH' if os.getenv(k,'').strip() else 'CHUA CAU HINH'))
-
-class DataError(Exception): pass
-class TemporaryError(DataError): pass
-class AccessError(DataError): pass
-
-def today_vn(): return datetime.now(VN).date()
-
-def parse_date(value):
-    if value is None or isinstance(value,bool): return None
-    try:
-        if isinstance(value, (int,float)) or re.fullmatch(r'\d{10}|\d{13}',str(value)):
-            n=float(value); n=n/1000 if n>=1e12 else n
-            return datetime.fromtimestamp(n,VN).date()
-        s=str(value).strip()
-        if re.fullmatch(r'\d{4}-\d{2}-\d{2}',s): return date.fromisoformat(s)
-        if re.fullmatch(r'\d{2}/\d{2}/\d{4}',s): return datetime.strptime(s,'%d/%m/%Y').date()
-        dt=datetime.fromisoformat(s.replace('Z','+00:00'))
-        if dt.tzinfo is None: return None
-        return dt.astimezone(VN).date()
-    except (ValueError, TypeError, OverflowError, OSError): return None
-
-def age_days(d, check=None): return ((check or today_vn())-d).days if d else None
-
-def parse_followers(value):
-    # (count, approximate). Unknown is None; zero is a legitimate count.
-    if isinstance(value,bool) or value is None: return None,False
-    if isinstance(value,int): return (value,False) if value>=0 else (None,False)
-    s=str(value).strip().lower().replace('\u00a0',' ').replace('\u202f',' ')
-    m=re.fullmatch(r'(\d[\d., ]*)\s*(k|m|b|n|nghìn|ngàn|triệu|tỷ|tr)?',s)
-    if not m: return None,False
-    n,suffix=m.groups(); n=n.strip()
-    try:
-        if suffix:
-            if not re.fullmatch(r'\d+(?:[.,]\d+)?',n): return None,False
-            scale={'k':1000,'n':1000,'nghìn':1000,'ngàn':1000,'m':1000000,'tr':1000000,'triệu':1000000,'b':1000000000,'tỷ':1000000000}[suffix]
-            return int(Decimal(n.replace(',','.'))*scale),True
-        if re.fullmatch(r'\d+',n): return int(n),False
-        if re.fullmatch(r'\d{1,3}([., ])\d{3}(?:\1\d{3})*',n): return int(re.sub(r'[., ]','',n)),False
-    except (ValueError,InvalidOperation): pass
-    return None,False
-
-def format_followers(n, approx=False):
-    return 'Không xác định' if n is None else ('≈ ' if approx else '')+f'{n:,}'.replace(',','.')
-
-def first_count(obj):
-    for val in (obj.get('follower_count'),obj.get('followers_count'),(obj.get('edge_followed_by') or {}).get('count')):
-        count,approx=parse_followers(val)
-        if count is not None: return count,approx
-    return None,False
-
-def canonical(url):
-    p=urlsplit(url); host=(p.hostname or '').lower()
-    if p.scheme!='https' or host not in HOSTS or p.username or p.password or p.port not in (None,443): raise DataError('URL không được hỗ trợ')
-    path=p.path.rstrip('/') or '/'; platform=HOSTS[host]
-    if platform=='Instagram':
-        m=re.search(r'/(?:p|reel|reels|tv)/([A-Za-z0-9_-]{1,20})(?:/|$)',path)
-        if not m: raise DataError('Cần URL bài viết/Reel Instagram, không phải hồ sơ')
-        return platform, 'https://www.instagram.com/p/'+m.group(1)+'/',m.group(1)
-    if platform=='Threads':
-        m=re.fullmatch(r'/(@[A-Za-z0-9._]+)/post/([A-Za-z0-9_-]+)',path)
-        if not m: raise DataError('Cần URL bài viết Threads')
-        return platform,'https://www.threads.com'+path,m.group(2)
-    # Facebook query may contain the actual post ID. Keep it.
-    return platform,urlunsplit(('https',host,path,p.query,'')),None
-
-def get(url, **kwargs):
-    try: r=requests.get(url,timeout=(8,15),**kwargs)
-    except requests.RequestException: raise TemporaryError('Kết nối nguồn dữ liệu thất bại') from None
-    if r.status_code in (401,403,429): raise AccessError(f'Nguồn giới hạn truy cập (HTTP {r.status_code})')
-    if r.status_code>=500: raise TemporaryError('Nguồn dữ liệu tạm lỗi')
-    if r.status_code!=200: raise DataError(f'Nguồn trả HTTP {r.status_code}')
-    return r
-
-def ig_json(path):
-    # Existing unofficial adapter, only with a session the operator is authorized to use.
-    sid=os.getenv('IG_SESSIONID','').strip()
-    if not sid: raise DataError('Chưa cấu hình IG_SESSIONID')
-    r=get('https://i.instagram.com/api/v1/'+path,headers={'Accept':'application/json'},cookies={'sessionid':sid},allow_redirects=False)
-    try: obj=r.json()
-    except ValueError: raise AccessError('Instagram không trả dữ liệu JSON') from None
-    if not isinstance(obj,dict) or obj.get('status')=='fail' or obj.get('challenge') or obj.get('checkpoint_url'): raise AccessError('Instagram yêu cầu xác minh hoặc từ chối truy cập')
-    return obj
-
-def media_id(code):
-    n=0
-    for c in code: n=n*64+ALPHABET.index(c)
-    return str(n)
-
-def instagram(code):
-    mid=media_id(code); items=ig_json('media/'+mid+'/info/').get('items') or []
-    if not isinstance(items,list) or len(items)!=1 or not isinstance(items[0],dict): raise DataError('Không xác định được đúng bài viết')
-    item=items[0]
-    if item.get('code')!=code and str(item.get('pk') or item.get('id') or '').split('_')[0]!=mid: raise DataError('Mã bài viết trả về không khớp')
-    user=item.get('user') or {}; username=user.get('username'); name=user.get('full_name'); pk=str(user.get('pk') or user.get('id') or '')
-    d=parse_date(item.get('taken_at')); count,approx=first_count(user)
-    if d is None: raise DataError('Instagram không trả ngày xuất bản xác minh được')
-    if d and 0<=age_days(d)<=30 and (count is None or not name) and pk.isdigit():
+def enforce_single_instance():
+    if os.path.exists(PID_FILE):
         try:
-            profile=ig_json('users/'+pk+'/info/').get('user') or {}
-            if str(profile.get('pk') or profile.get('id') or '')==pk and (not username or (profile.get('username') or '').lower()==username.lower()):
-                n,a=first_count(profile)
-                if n is not None: count,approx=n,a
-                name=profile.get('full_name') or name
-        except DataError as e: LOG.info('Chưa lấy đủ thông tin hồ sơ: %s',str(e))
-    return dict(date=d,username=username,name=name,followers=count,approx=approx)
+            with open(PID_FILE, "r") as f:
+                old_pid = int(f.read().strip())
+            if old_pid != os.getpid():
+                os.kill(old_pid, signal.SIGKILL)
+        except Exception:
+            pass
+    try:
+        with open(PID_FILE, "w") as f:
+            f.write(str(os.getpid()))
+    except Exception:
+        pass
 
-class Structured(HTMLParser):
-    def __init__(self): super().__init__(convert_charrefs=True); self.active=False; self.buf=[]; self.nodes=[]
-    def handle_starttag(self, tag, attrs):
-        if tag=='script' and dict(attrs).get('type','').lower()=='application/ld+json': self.active=True; self.buf=[]
-    def handle_data(self,data):
-        if self.active: self.buf.append(data)
-    def handle_endtag(self,tag):
-        if tag=='script' and self.active:
-            self.active=False
-            try: self.nodes.append(json.loads(''.join(self.buf)))
-            except ValueError: pass
 
-def walk(x):
-    if isinstance(x,dict):
-        yield x
-        for v in x.values(): yield from walk(v)
-    elif isinstance(x,list):
-        for v in x: yield from walk(v)
+DEFAULT_SHEET_URL = "https://script.google.com/macros/s/AKfycbzDYSZ95Y12r1UbYzyIQYyyukAKDrpOmxbEdY22e83T4PzXoQoxWN7JPt8JuuYVxZtZ/exec"
+DEFAULT_TELEGRAM_TOKEN = "9072026466:AAFiDyBNXKj3pS9dzxQFlhrD8p_iU5_UqX0"
+DEFAULT_FILTER_ENABLED = True
 
-def same_url(a,b):
-    try: return canonical(a)[1]==canonical(b)[1]
-    except (DataError,ValueError,TypeError): return False
 
-def public_data(url, platform):
-    r=get(url,allow_redirects=False,headers={'Accept':'text/html'})
-    parser=Structured(); parser.feed(r.text)
-    for obj in walk(parser.nodes):
-        types=obj.get('@type',[]); types=[types] if isinstance(types,str) else types
-        if not isinstance(types,list) or not any(t in ('SocialMediaPosting','BlogPosting','Article','VideoObject','ImageObject') for t in types): continue
-        link=obj.get('url') or obj.get('mainEntityOfPage') or obj.get('@id')
-        if isinstance(link,dict): link=link.get('@id') or link.get('url')
-        if not isinstance(link,str) or not same_url(link,url): continue
-        d=parse_date(obj.get('datePublished') or obj.get('uploadDate'))
-        author=obj.get('author') or {}; author=author if isinstance(author,dict) else {}
-        au=author.get('url'); username=author.get('alternateName'); name=author.get('name')
-        if not username and isinstance(au,str):
-            p=urlsplit(au); parts=p.path.strip('/').split('/')
-            if HOSTS.get(p.hostname)==platform and len(parts)==1 and parts[0] and parts[0]!='profile.php': username=parts[0].lstrip('@')
-        return dict(date=d,username=username,name=name,followers=None,approx=False)
-    raise DataError('Không có dữ liệu xuất bản công khai khớp đúng URL')
+def get_vn_today():
+    return datetime.now(VN_TZ).date()
 
-def scrape(platform,url,code):
-    if platform=='Instagram' and os.getenv('IG_SESSIONID','').strip(): return instagram(code)
-    return public_data(url,platform)
 
-def scrape_retry(platform,url,code):
-    for i in range(3):
-        try: return scrape(platform,url,code)
-        except TemporaryError:
-            if i==2: raise
-            time.sleep(2**i)
-
-class Telegram:
-    def __init__(self,token): self.base='https://api.telegram.org/bot'+token+'/'
-    def call(self,method,**payload):
-        try:
-            r=requests.post(self.base+method,json=payload,timeout=40)
-            data=r.json()
-        except (requests.RequestException,ValueError): raise TemporaryError('Telegram tạm lỗi') from None
-        if not data.get('ok'):
-            code=data.get('error_code',r.status_code)
-            if code==429:
-                time.sleep(min(60,int(data.get('parameters',{}).get('retry_after',3))))
-                raise TemporaryError('Telegram giới hạn tần suất')
-            raise DataError(f'Telegram HTTP {code}')
-        return data.get('result')
-    def send(self,chat,text):
-        for i in range(3):
-            try: return self.call('sendMessage',chat_id=chat,text=text[:3900],disable_web_page_preview=True)
-            except TemporaryError:
-                if i==2: raise
-                time.sleep(2**i)
-
-def links(text):
-    return list(dict.fromkeys(u.rstrip('.,;:!?)]') for u in re.findall(r'https://[^\s<>"\']+',text)))
-
-def handle(tg,chat,text):
-    if text.strip() in ('/start','/help','/status'):
-        tg.send(chat,'Bot đang hoạt động. Gửi một hoặc nhiều URL HTTPS. Lọc ngày 0–30 theo GMT+7. Không sử dụng Sheet. Instagram: '+('đã cấu hình phiên' if os.getenv('IG_SESSIONID') else 'chỉ dữ liệu công khai')+'. Facebook/Threads: thử dữ liệu công khai, có thể thiếu.'); return
-    seen=set()
-    for raw in links(text):
-        try:
-            platform,url,code=canonical(raw)
-            if url in seen: continue
-            seen.add(url)
-            x=scrape_retry(platform,url,code); d=x.get('date'); age=age_days(d)
-            if age is None: msg='⚠️ Không xác định ngày đăng; không đưa vào kết quả lọc.\n'+raw
-            elif age<0 or age>30: msg=f'⏭ Bỏ qua: tuổi bài {age} ngày, ngoài 0–30.\n'+raw
-            else:
-                name=x.get('name') or 'Không xác định'; un=x.get('username') or 'Không xác định'
-                msg=f"✅ {platform}\n1. Tài khoản: {name} ({un})\n2. Số follow: {format_followers(x.get('followers'),x.get('approx',False))}\n3. URL bài viết: {raw}\n4. Ngày đăng: {d:%d/%m/%Y} ({age} ngày trước)"
-        except DataError as e: msg='⚠️ '+str(e)+'\n'+raw
-        except Exception as e: LOG.warning('Lỗi xử lý link: %s',type(e).__name__); msg='⚠️ Lỗi xử lý link.\n'+raw
-        try: tg.send(chat,msg)
-        except DataError as e: LOG.warning('Không gửi được kết quả: %s',str(e))
-
-def run():
-    token=os.environ.get('TELEGRAM_BOT_TOKEN','').strip(); owner=os.environ.get('TELEGRAM_CHAT_ID','').strip()
-    if not token or not owner.isdigit(): raise SystemExit('Cần TELEGRAM_BOT_TOKEN và TELEGRAM_CHAT_ID cá nhân trong Secrets')
-    tg=Telegram(token); offset=None
-    while True:
-        try:
-            updates=tg.call('getUpdates',offset=offset,timeout=25,limit=20,allowed_updates=['message'])
-            for upd in updates or []:
-                m=upd.get('message') or {}; c=m.get('chat') or {}
-                if c.get('type')=='private' and str(c.get('id'))==owner:
-                    try: handle(tg,owner,m.get('text') or m.get('caption') or '')
-                    except DataError as e: LOG.warning('Lỗi gửi phản hồi: %s',str(e))
-                offset=upd['update_id']+1
-        except DataError as e: LOG.warning('%s',str(e)); time.sleep(5)
-
-class Health(BaseHTTPRequestHandler):
-    def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(b'Bot process running')
-    def log_message(self,*args): pass
-if __name__=='__main__':
-    logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
-    if sys.argv[1:] == ['--configure']:
-        configure()
-    elif sys.argv[1:] == ['--check-config']:
-        check_config()
-    elif not sys.argv[1:]:
-        load_config()
-        if os.getenv('PORT'): Thread(target=ThreadingHTTPServer(('0.0.0.0',int(os.environ['PORT'])),Health).serve_forever,daemon=True).start()
-        run()
+def get_cutoff_date(today_dt=None):
+    if today_dt is None:
+        today_dt = get_vn_today()
+    if today_dt.month == 1:
+        prev_year = today_dt.year - 1
+        prev_month = 12
     else:
-        raise SystemExit('Dùng: python bot.py [--configure | --check-config]')
+        prev_year = today_dt.year
+        prev_month = today_dt.month - 1
+
+    max_day_in_prev = calendar.monthrange(prev_year, prev_month)[1]
+    cutoff_day = min(today_dt.day, max_day_in_prev)
+    return date(prev_year, prev_month, cutoff_day)
+
+
+def check_date_filter(date_str, filter_enabled=True):
+    if not filter_enabled:
+        return True, "Không lọc"
+    if not date_str or date_str == 'N/A':
+        return False, "Không rõ ngày (N/A)"
+    try:
+        post_dt = datetime.strptime(date_str.strip(), "%d/%m/%Y").date()
+        cutoff_dt = get_cutoff_date()
+        cutoff_str = cutoff_dt.strftime("%d/%m/%Y")
+
+        if post_dt >= cutoff_dt:
+            return True, f"Hợp lệ ({date_str} >= {cutoff_str})"
+        else:
+            return False, f"Loại ({date_str} < mốc {cutoff_str})"
+    except Exception:
+        return False, f"Lỗi định dạng ngày ({date_str})"
+
+
+def decode_unicode_escapes(text):
+    if not text:
+        return ''
+    s = str(text)
+    if '\\u' in s:
+        try:
+            s = bytes(s, 'utf-8').decode('unicode_escape')
+            s = s.encode('utf-16', 'surrogatepass').decode('utf-16')
+        except Exception:
+            try:
+                s = json.loads(f'"{s}"')
+            except Exception:
+                pass
+    return html.unescape(s)
+
+
+def clean_display_name(raw_name):
+    if not raw_name or raw_name == 'N/A':
+        return 'N/A'
+    name = decode_unicode_escapes(raw_name)
+    name = re.sub(r'\s*\(@[a-zA-Z0-9_\.\-]+\)', '', name)
+    name = re.sub(
+        r'\s*(?:•|on Instagram|on Threads|\| Instagram|\| Facebook|Facebook|- Home|- Trang chủ|Instagram photos and videos).*$',
+        '',
+        name,
+        flags=re.IGNORECASE
+    )
+    name = re.sub(r'^.*?from\s+', '', name, flags=re.IGNORECASE)
+    name = re.sub(r'[\r\n\t]+', ' ', name)
+    name = re.sub(r'\s+', ' ', name).strip(' -•|:·"\'')
+
+    bad_words = {
+        'login', 'log in', 'sign up', 'đăng nhập', 'đăng ký', 'security check',
+        'page not found', 'instagram', 'threads', 'facebook', 'video', 'videos',
+        'reel', 'reels', 'post', 'posts', 'photo', 'photos', 'watch', 'home', ''
+    }
+    if name.lower() in bad_words or any(
+        x in name.lower() for x in ['log in', 'sign up', 'đăng nhập', 'page not found', 'instagram photos']
+    ):
+        return 'N/A'
+    return name
+
+
+def is_valid_username(cand):
+    if not cand or cand == 'N/A':
+        return False
+    c_low = str(cand).strip().lower()
+    reserved = {
+        'login', 'log_in', 'signin', 'signup', 'accounts', 'account',
+        'explore', 'reels', 'reel', 'p', 'stories', 'direct', 'tv',
+        'embed', 'graphql', 'api', 'static', 'about', 'legal', 'privacy',
+        'terms', 'help', 'directory', 'developer', 'blog', 'jobs', 'web',
+        'instagram', 'threads', 'facebook', 'watch', 'share', 'posts',
+        'videos', 'story.php', 'profile.php', 'groups', 'pages', 'checkpoint', 'home.php'
+    }
+    return c_low not in reserved and len(c_low) >= 2 and bool(re.match(r'^[a-zA-Z0-9_\.\-]+$', str(cand).strip()))
+
+
+def format_count_1dec(num):
+    if num is None:
+        return 'N/A'
+    try:
+        val = float(num)
+        if val >= 1_000_000_000:
+            formatted = f"{val / 1_000_000_000:.1f}"
+            return (formatted[:-2] if formatted.endswith('.0') else formatted) + "B"
+        elif val >= 1_000_000:
+            formatted = f"{val / 1_000_000:.1f}"
+            return (formatted[:-2] if formatted.endswith('.0') else formatted) + "M"
+        elif val >= 1_000:
+            formatted = f"{val / 1_000:.1f}"
+            return (formatted[:-2] if formatted.endswith('.0') else formatted) + "K"
+        return str(int(round(val)))
+    except Exception:
+        return 'N/A'
+
+
+def parse_and_round_follower(raw_val):
+    if not raw_val or raw_val == 'N/A':
+        return 'N/A'
+    s = str(raw_val).strip()
+
+    m_unit = re.match(r'^([0-9]+(?:[\.,][0-9]+)?)\s*(tr|triệu|n|nghìn|ngàn|tỷ|b|m|k)$', s, re.IGNORECASE)
+    if m_unit:
+        num_f = float(m_unit.group(1).replace(',', '.'))
+        unit = m_unit.group(2).lower()
+        mult = 1
+        if unit in ['k', 'n', 'nghìn', 'ngàn']:
+            mult = 1_000
+        elif unit in ['m', 'tr', 'triệu']:
+            mult = 1_000_000
+        elif unit in ['b', 'tỷ']:
+            mult = 1_000_000_000
+        return format_count_1dec(num_f * mult)
+
+    digits_only = re.sub(r'[\.,\s]', '', s)
+    if digits_only.isdigit():
+        return format_count_1dec(int(digits_only))
+
+    return s
+
+
+def extract_profile_from_blob(blob_text, target_username):
+    full_name = 'N/A'
+    followers = 'N/A'
+    if not blob_text:
+        return full_name, followers
+
+    text_dec = decode_unicode_escapes(blob_text)
+    u_esc = re.escape(target_username)
+
+    for m_pair in re.finditer(rf'([^\n\r\|\•\:\;\(\)\[\]\"\'<>]{{1,65}}?)\s*\(@{u_esc}\)', text_dec, re.IGNORECASE):
+        cand = clean_display_name(m_pair.group(1))
+        if cand != 'N/A':
+            full_name = cand
+            break
+
+    for m_anchor in re.finditer(rf'(?:\(@{u_esc}\)|/{u_esc}/|"{u_esc}")', text_dec, re.IGNORECASE):
+        win = text_dec[max(0, m_anchor.start() - 260):min(len(text_dec), m_anchor.end() + 260)]
+        f_m = re.search(
+            r'\b([0-9]{1,3}(?:[\.,][0-9]{3})+|[0-9]+(?:[\.,][0-9]+)?\s*(?:K|M|B|Tr|Triệu|N|Nghìn|Ngàn)?)\s*(?:Followers|Follower|người theo dõi)\b',
+            win,
+            re.IGNORECASE
+        )
+        if f_m:
+            followers = parse_and_round_follower(f_m.group(1))
+            break
+
+    if full_name == 'N/A':
+        for pat_fn in [
+            rf'"username"\s*:\s*"{u_esc}"[\s\S]{{0,500}}?"full_name"\s*:\s*"([^"]+)"',
+            rf'"full_name"\s*:\s*"([^"]+)"[\s\S]{{0,500}}?"username"\s*:\s*"{u_esc}"'
+        ]:
+            m_fn = re.search(pat_fn, text_dec, re.IGNORECASE)
+            if m_fn:
+                cand = clean_display_name(m_fn.group(1))
+                if cand != 'N/A':
+                    full_name = cand
+                    break
+
+    if followers == 'N/A':
+        for pat_flw in [
+            rf'"username"\s*:\s*"{u_esc}"[\s\S]{{0,1200}}?"edge_followed_by"\s*:\s*\{{\s*"count"\s*:\s*(\d+)',
+            rf'"edge_followed_by"\s*:\s*\{{\s*"count"\s*:\s*(\d+)[\s\S]{{0,1200}}?"username"\s*:\s*"{u_esc}"',
+            rf'"username"\s*:\s*"{u_esc}"[\s\S]{{0,1200}}?"follower_count"\s*:\s*(\d+)',
+            rf'"follower_count"\s*:\s*(\d+)[\s\S]{{0,1200}}?"username"\s*:\s*"{u_esc}"'
+        ]:
+            m_flw = re.search(pat_flw, text_dec, re.IGNORECASE)
+            if m_flw:
+                followers = format_count_1dec(int(m_flw.group(1)))
+                break
+
+    return full_name, followers
+
+
+def format_timestamp(ts_val):
+    if not ts_val or ts_val == 'N/A':
+        return 'N/A'
+    try:
+        s_val = str(ts_val).strip()
+        if s_val.isdigit():
+            num = int(s_val)
+            if num > 10_000_000_000:
+                num = num / 1000.0
+            if 1_262_304_000 < num < 3_500_000_000:
+                return datetime.fromtimestamp(num, VN_TZ).strftime("%d/%m/%Y")
+        iso_match = re.search(r'(\d{4})-(\d{2})-(\d{2})', s_val)
+        if iso_match:
+            y, m, d = iso_match.groups()
+            return f"{d}/{m}/{y}"
+    except Exception:
+        pass
+    return 'N/A'
+
+
+def parse_relative_date_text(text_content):
+    if not text_content:
+        return 'N/A'
+    now_vn = datetime.now(VN_TZ)
+
+    if re.search(r'\b(?:vừa xong|just now)\b', text_content, re.IGNORECASE):
+        return now_vn.strftime("%d/%m/%Y")
+    if re.search(r'\b(?:hôm qua|yesterday)\b', text_content, re.IGNORECASE):
+        return (now_vn - timedelta(days=1)).strftime("%d/%m/%Y")
+
+    rel_match = re.search(
+        r'\b(\d+)\s*(giây|phút|giờ|ngày|tuần|tháng|năm|sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days|week|weeks|month|months|year|years|s|m|h|d|w|y)\b(?:\s*(?:trước|ago))?',
+        text_content,
+        re.IGNORECASE
+    )
+    if rel_match:
+        val = int(rel_match.group(1))
+        unit = rel_match.group(2).lower()
+        if unit in ['giây', 'sec', 'secs', 'second', 'seconds', 's', 'phút', 'min', 'mins', 'minute', 'minutes', 'm', 'giờ', 'hr', 'hrs', 'hour', 'hours', 'h']:
+            return now_vn.strftime("%d/%m/%Y")
+        elif unit in ['ngày', 'day', 'days', 'd']:
+            return (now_vn - timedelta(days=val)).strftime("%d/%m/%Y")
+        elif unit in ['tuần', 'week', 'weeks', 'w']:
+            return (now_vn - timedelta(weeks=val)).strftime("%d/%m/%Y")
+        elif unit in ['tháng', 'month', 'months']:
+            return (now_vn - timedelta(days=val * 30)).strftime("%d/%m/%Y")
+        elif unit in ['năm', 'year', 'years', 'y']:
+            return (now_vn - timedelta(days=val * 365)).strftime("%d/%m/%Y")
+
+    months_map = {
+        'jan': 1, 'january': 1, 'feb': 2, 'february': 2, 'mar': 3, 'march': 3,
+        'apr': 4, 'april': 4, 'may': 5, 'jun': 6, 'june': 6,
+        'jul': 7, 'july': 7, 'aug': 8, 'august': 8, 'sep': 9, 'september': 9,
+        'oct': 10, 'october': 10, 'nov': 11, 'november': 11, 'dec': 12, 'december': 12
+    }
+    en_date_full = re.search(r'\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(\d{1,2}),?\s+(\d{4})\b', text_content, re.IGNORECASE)
+    if en_date_full:
+        m = months_map[en_date_full.group(1).lower()]
+        d, y = int(en_date_full.group(2)), int(en_date_full.group(3))
+        if 1 <= d <= 31:
+            return f"{d:02d}/{m:02d}/{y}"
+
+    en_date_short = re.search(r'\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(\d{1,2})\b', text_content, re.IGNORECASE)
+    if en_date_short:
+        m = months_map[en_date_short.group(1).lower()]
+        d = int(en_date_short.group(2))
+        if 1 <= d <= 31:
+            y = now_vn.year if m <= now_vn.month else now_vn.year - 1
+            return f"{d:02d}/{m:02d}/{y}"
+
+    return 'N/A'
+
+
+def extract_date_from_html(html_content, shortcode=None):
+    if not html_content:
+        return 'N/A'
+    if shortcode:
+        for pat_sc in [
+            rf'"code"\s*:\s*"{re.escape(shortcode)}"[\s\S]{{0,1500}}?"taken_at"\s*:\s*(\d{{10}})',
+            rf'"taken_at"\s*:\s*(\d{{10}})[\s\S]{{0,1500}}?"code"\s*:\s*"{re.escape(shortcode)}"'
+        ]:
+            sc_m = re.search(pat_sc, html_content)
+            if sc_m:
+                dt = format_timestamp(sc_m.group(1))
+                if dt != 'N/A':
+                    return dt
+
+    for pat in [
+        r'<time[^>]*datetime=["\']([^"\']+)["\']',
+        r'"(?:datePublished|uploadDate|dateCreated)"\s*:\s*"([^"]+)"',
+        r'"taken_at_timestamp"\s*:\s*(\d{10})',
+        r'"publish_time"\s*:\s*(\d{10})',
+        r'"creation_time"\s*:\s*(\d{10})',
+        r'data-utime=["\'](\d{10})["\']'
+    ]:
+        m = re.search(pat, html_content, re.IGNORECASE)
+        if m:
+            dt = format_timestamp(m.group(1))
+            if dt != 'N/A':
+                return dt
+
+    meta_desc = re.search(r'<meta[^>]*property=["\']og:description["\'][^>]*content=["\']([^"\']+)["\']', html_content, re.IGNORECASE)
+    if meta_desc:
+        dt = parse_relative_date_text(meta_desc.group(1))
+        if dt != 'N/A':
+            return dt
+
+    return 'N/A'
+
+
+def extract_stt_and_urls(raw_text):
+    items = []
+    if not raw_text:
+        return items
+    url_pattern = r'https?://(?:www\.|m\.)?(?:instagram\.com|threads\.net|facebook\.com|fb\.watch|fb\.com)/[^\s,]*'
+    matches = list(re.finditer(url_pattern, raw_text, re.IGNORECASE))
+    default_idx = 1
+    for i, match in enumerate(matches):
+        clean_url = match.group(0).split('?')[0].rstrip('/')
+        start_pos = matches[i - 1].end() if i > 0 else 0
+        prefix_text = raw_text[start_pos:match.start()]
+        stt_candidates = re.findall(r'(?<![\d\.])\b(\d+)\b(?!\s*[kKmMbB\.\d])', prefix_text)
+        stt_val = stt_candidates[-1] if stt_candidates else str(default_idx)
+        items.append((stt_val, clean_url))
+        default_idx += 1
+    return items
+
+
+def natural_sort_key(item_dict):
+    stt_str = str(item_dict.get('stt', '')).strip()
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r'(\d+)', stt_str)]
+
+
+def format_account_display(full_name, username):
+    u_clean = username.lstrip('@').strip() if username and username != 'N/A' else ''
+    fn_clean = clean_display_name(full_name)
+    if fn_clean != 'N/A' and u_clean:
+        return f"@{u_clean}" if fn_clean.lower() == u_clean.lower() else f"{fn_clean} (@{u_clean})"
+    return f"@{u_clean}" if u_clean else (fn_clean if fn_clean != 'N/A' else 'N/A')
+
+
+PROFILE_CACHE = {}
+
+
+async def fetch_url_text_fast(context, url, timeout_ms=3500):
+    page = await context.new_page()
+    try:
+        await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+        await asyncio.sleep(0.35)
+        html_txt = await page.content()
+        try:
+            body_txt = await page.inner_text("body")
+        except Exception:
+            body_txt = ""
+        return html_txt + "\n" + body_txt
+    except Exception:
+        return ""
+    finally:
+        await page.close()
+
+
+async def resolve_profile_fast(context, username, initial_fn='N/A', initial_followers='N/A'):
+    c_key = username.lower()
+    if c_key in PROFILE_CACHE:
+        return PROFILE_CACHE[c_key]
+
+    full_name = clean_display_name(initial_fn)
+    followers = parse_and_round_follower(initial_followers)
+
+    if full_name == 'N/A' or followers == 'N/A':
+        q = quote_plus(f'"(@{username})" instagram')
+        # Bắn đồng thời 3 cổng siêu nhẹ cùng 1 lúc (~2.5s xong tất cả)
+        blobs = await asyncio.gather(
+            fetch_url_text_fast(context, f"https://www.bing.com/search?q={q}", 3500),
+            fetch_url_text_fast(context, f"https://search.brave.com/search?q={q}", 3500),
+            fetch_url_text_fast(context, f"https://www.instagram.com/{username}/", 3500)
+        )
+        for blob in blobs:
+            if not blob:
+                continue
+            fn_b, flw_b = extract_profile_from_blob(blob, username)
+            if full_name == 'N/A' and fn_b != 'N/A':
+                full_name = fn_b
+            if followers == 'N/A' and flw_b != 'N/A':
+                followers = flw_b
+            if full_name != 'N/A' and followers != 'N/A':
+                break
+
+    res = {'full_name': full_name, 'followers': followers}
+    if full_name != 'N/A' or followers != 'N/A':
+        PROFILE_CACHE[c_key] = res
+    return res
+
+
+async def scan_post_step1(context, stt, original_url):
+    target_username = None
+    post_date = 'N/A'
+    found_fn = 'N/A'
+    found_flw = 'N/A'
+
+    media_match = re.search(r'instagram\.com/(?:reel|reels|p)/([a-zA-Z0-9_\-]+)', original_url, re.IGNORECASE)
+    profile_match = re.search(r'instagram\.com/([a-zA-Z0-9_\.\-]+)', original_url, re.IGNORECASE)
+
+    if media_match:
+        shortcode = media_match.group(1)
+        # Ưu tiên /embed/ trước vì tải cực nhanh (~0.6s) và luôn có sẵn username + ngày
+        emb_html = await fetch_url_text_fast(context, f"https://www.instagram.com/p/{shortcode}/embed/", 3500)
+        if emb_html:
+            post_date = extract_date_from_html(emb_html, shortcode)
+            u_m = re.search(r'"username"\s*:\s*"([a-zA-Z0-9_\.\-]+)"', emb_html) or \
+                  re.search(r'class=["\']UsernameText["\'][^>]*>([^<]+)<', emb_html, re.IGNORECASE)
+            if u_m and is_valid_username(u_m.group(1).replace('@', '').strip()):
+                target_username = u_m.group(1).replace('@', '').strip()
+                found_fn, found_flw = extract_profile_from_blob(emb_html, target_username)
+
+        # Chỉ mở trang gốc nếu /embed/ chưa có đủ ngày hoặc username
+        if post_date == 'N/A' or not target_username:
+            orig_html = await fetch_url_text_fast(context, original_url, 4500)
+            if orig_html:
+                if post_date == 'N/A':
+                    post_date = extract_date_from_html(orig_html, shortcode)
+                if not target_username:
+                    u_m = re.search(r'"owner"\s*:\s*\{[^}]*?"username"\s*:\s*"([a-zA-Z0-9_\.\-]+)"', orig_html) or \
+                          re.search(r'"user"\s*:\s*\{[^}]*?"username"\s*:\s*"([a-zA-Z0-9_\.\-]+)"', orig_html)
+                    if u_m and is_valid_username(u_m.group(1)):
+                        target_username = u_m.group(1)
+                if target_username:
+                    fn2, flw2 = extract_profile_from_blob(orig_html, target_username)
+                    if found_fn == 'N/A':
+                        found_fn = fn2
+                    if found_flw == 'N/A':
+                        found_flw = flw2
+
+    elif profile_match and is_valid_username(profile_match.group(1)):
+        target_username = profile_match.group(1)
+
+    return {
+        'stt': stt,
+        'url_goc': original_url,
+        'username': target_username or 'N/A',
+        'ten_hien_thi': found_fn,
+        'followers': found_flw,
+        'ngay_dang': post_date
+    }
+
+
+async def process_batch_items(context, items_with_stt, filter_enabled=True):
+    valid_results = []
+    skipped_results = []
+
+    sem1 = asyncio.Semaphore(10)
+
+    async def worker_step1(stt, url):
+        async with sem1:
+            return await scan_post_step1(context, stt, url)
+
+    raw_posts = await asyncio.gather(*[worker_step1(stt, url) for stt, url in items_with_stt])
+    raw_posts.sort(key=natural_sort_key)
+
+    passed_posts = []
+    for item in raw_posts:
+        is_ok, reason = check_date_filter(item['ngay_dang'], filter_enabled)
+        if is_ok:
+            passed_posts.append(item)
+        else:
+            skipped_results.append({'stt': item['stt'], 'url': item['url_goc'], 'reason': reason})
+
+    sem2 = asyncio.Semaphore(8)
+
+    async def worker_step2(item):
+        async with sem2:
+            uname = item['username']
+            fn = clean_display_name(item['ten_hien_thi'])
+            flw = item['followers']
+            if uname != 'N/A':
+                prof = await resolve_profile_fast(context, uname, fn, flw)
+                fn = prof['full_name']
+                flw = prof['followers']
+            item['ten_hien_thi'] = fn
+            item['followers'] = flw
+            item['account_display'] = format_account_display(fn, uname)
+            print(f"   -> [STT {item['stt']}] {item['account_display']} | Follow: {flw} | Ngày: {item['ngay_dang']}")
+            return item
+
+    valid_results = await asyncio.gather(*[worker_step2(it) for it in passed_posts])
+    valid_results.sort(key=natural_sort_key)
+    return valid_results, skipped_results
+
+
+def push_to_google_sheet(sheet_url, data_row):
+    if not sheet_url:
+        return
+    try:
+        payload = {
+            "stt": data_row.get("stt", ""),
+            "url_goc": data_row.get("url_goc", ""),
+            "username": data_row.get("username", ""),
+            "ten_hien_thi": data_row.get("ten_hien_thi", ""),
+            "followers": data_row.get("followers", ""),
+            "following": "N/A",
+            "bai_viet": "N/A",
+            "ngay_dang": data_row.get("ngay_dang", "N/A")
+        }
+        requests.post(sheet_url, json=payload, timeout=10)
+    except Exception:
+        pass
+
+
+def send_telegram_message(token, chat_id, text):
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    for chunk in [text[i:i + 3800] for i in range(0, len(text), 3800)]:
+        try:
+            requests.post(url, json={"chat_id": chat_id, "text": chunk, "disable_web_page_preview": True}, timeout=15)
+        except Exception:
+            pass
+
+
+def format_telegram_results_messages(valid_results):
+    messages = []
+    current_msg = ""
+    for item in valid_results:
+        block = (
+            f"✅ [STT {item['stt']}]\n"
+            f"1. Tên tài khoản: {item['account_display']}\n"
+            f"2. Số follow: {item['followers']}\n"
+            f"3. URL bài viết: {item['url_goc']}\n"
+            f"4. Ngày đăng: {item['ngay_dang']}\n"
+            f"────────────────────\n"
+        )
+        if len(current_msg) + len(block) > 3500:
+            messages.append(current_msg.strip())
+            current_msg = block
+        else:
+            current_msg += block
+    if current_msg.strip():
+        messages.append(current_msg.strip())
+    return messages
+
+
+async def run_telegram_bot(token, sheet_url, initial_filter_enabled=True):
+    base_url = f"https://api.telegram.org/bot{token}"
+    offset = None
+    filter_enabled = initial_filter_enabled
+
+    me = requests.get(f"{base_url}/getMe", timeout=10).json()
+    if not me.get("ok"):
+        print("❌ Token Telegram không hợp lệ!")
+        return
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--disable-blink-features=AutomationControlled"]
+        )
+        context = await browser.new_context(
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+            viewport={'width': 1366, 'height': 768},
+            locale="en-US"
+        )
+        await context.route(
+            "**/*",
+            lambda route: route.abort() if route.request.resource_type in ["image", "media", "font", "stylesheet"] else route.continue_()
+        )
+
+        print(f"⚡ BOT @{me['result']['username']} SIÊU TỐC ĐÃ SẴN SÀNG (V8)! Hôm nay: {get_vn_today().strftime('%d/%m/%Y')} | Mốc giữ bài: từ {get_cutoff_date().strftime('%d/%m/%Y')} trở lên")
+
+        while True:
+            try:
+                params = {"timeout": 30, "allowed_updates": ["message"]}
+                if offset:
+                    params["offset"] = offset
+                resp = await asyncio.to_thread(requests.get, f"{base_url}/getUpdates", params=params, timeout=35)
+                data = resp.json()
+                if not data.get("ok"):
+                    await asyncio.sleep(2)
+                    continue
+
+                for update in data.get("result", []):
+                    offset = update["update_id"] + 1
+                    msg = update.get("message")
+                    if not msg:
+                        continue
+
+                    chat_id = msg["chat"]["id"]
+                    text = msg.get("text") or msg.get("caption") or ""
+                    cmd = text.strip().lower()
+                    today_str = get_vn_today().strftime('%d/%m/%Y')
+                    cutoff_str = get_cutoff_date().strftime('%d/%m/%Y')
+
+                    if cmd in ["/start", "/help"]:
+                        send_telegram_message(token, chat_id,
+                            f"⚡ Bot Check Link Instagram V8 Siêu Tốc (Hôm nay: {today_str})\n"
+                            f"📌 Mốc lọc tự động: Giữ bài từ {cutoff_str} trở lên (dưới {cutoff_str} loại bỏ)\n"
+                            f"• /loc_on : Bật lọc theo mốc ngày tháng trước\n"
+                            f"• /loc_off : Tắt lọc (Lấy tất cả)\n"
+                            f"• /status : Kiểm tra trạng thái & mốc ngày hiện tại"
+                        )
+                        continue
+                    elif cmd == "/loc_on":
+                        filter_enabled = True
+                        send_telegram_message(token, chat_id, f"✅ Đã bật lọc: Giữ bài từ {cutoff_str} trở lên (dưới {cutoff_str} bỏ).")
+                        continue
+                    elif cmd == "/loc_off":
+                        filter_enabled = False
+                        send_telegram_message(token, chat_id, "🔓 Đã tắt bộ lọc ngày (Lấy tất cả).")
+                        continue
+                    elif cmd == "/status":
+                        st = f"BẬT (Giữ từ {cutoff_str} trở lên)" if filter_enabled else "TẮT"
+                        send_telegram_message(token, chat_id, f"🟢 Bot V8 Siêu Tốc đang chạy!\n📅 Hôm nay: {today_str}\n⚙️ Bộ lọc: {st}")
+                        continue
+
+                    items = extract_stt_and_urls(text)
+                    if not items:
+                        continue
+
+                    send_telegram_message(token, chat_id, f"⚡ Đang quét nhanh {len(items)} link (Mốc giữ bài: từ {cutoff_str} trở lên)...")
+                    t0 = time.time()
+                    valid_results, skipped_results = await process_batch_items(context, items, filter_enabled)
+                    elapsed = round(time.time() - t0, 1)
+
+                    for item in valid_results:
+                        await asyncio.to_thread(push_to_google_sheet, sheet_url, item)
+
+                    send_telegram_message(token, chat_id,
+                        f"🎉 XONG TRONG {elapsed}s!\n"
+                        f"• Nhận: {len(items)} | Hợp lệ (>= {cutoff_str}): {len(valid_results)} | Loại: {len(skipped_results)}"
+                    )
+
+                    for r_msg in format_telegram_results_messages(valid_results):
+                        send_telegram_message(token, chat_id, r_msg)
+
+                    if skipped_results:
+                        skip_lines = ["🚫 Link bị loại:"] + [f"- [STT {s['stt']}] {s['reason']}" for s in skipped_results[:25]]
+                        send_telegram_message(token, chat_id, "\n".join(skip_lines))
+
+            except Exception as e:
+                print(f"[Lỗi]: {e}")
+                await asyncio.sleep(2)
+
+
+def main():
+    enforce_single_instance()
+    if sys.platform == 'win32':
+        asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+    asyncio.run(run_telegram_bot(DEFAULT_TELEGRAM_TOKEN, DEFAULT_SHEET_URL, DEFAULT_FILTER_ENABLED))
+
+
+if __name__ == "__main__":
+    main()
